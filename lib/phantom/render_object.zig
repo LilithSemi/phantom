@@ -29,6 +29,10 @@ pub const RenderObject = struct {
     /// Keyboard handlers installed by a focusable widget. Null for everything that
     /// does not take the keyboard. The focus manager collects these in tree order.
     focus: ?*@import("focus.zig").FocusHandlers = null,
+    semantics: ?@import("semantics.zig").Properties = null,
+    semantics_id: @import("semantics.zig").Id = 0,
+    /// Text and icon render objects can supply a name to enclosing controls.
+    semantics_label: []const u8 = "",
     /// Keyboard handlers installed by a `KeyboardListener`. This widget does not join
     /// the Tab order, so it carries its own slot instead of sharing `focus`. The focus
     /// manager collects these in tree order too, and consults them last: after the
@@ -64,6 +68,16 @@ pub const RenderObject = struct {
     }
     pub fn paint(self: *RenderObject, cv: *canvas_mod.Canvas, offset: geom.PhysicalOffset) !void {
         self.origin = offset;
+        const was_hidden = cv.accessibility_hidden;
+        if (cv.accessibility_enabled) {
+            if (self.semantics) |properties| {
+                cv.accessibility_hidden = was_hidden or switch (properties.role) {
+                    .group, .dialog, .menu, .listbox, .table, .table_row, .navigation, .main, .tab_list, .tab_panel, .radio_group, .form, .tree => false,
+                    else => true,
+                };
+            }
+        }
+        defer cv.accessibility_hidden = was_hidden;
         return self.paintFn(self, cv, offset);
     }
     pub fn destroy(self: *RenderObject, gpa: std.mem.Allocator) void {

@@ -167,7 +167,7 @@ pub const Harness = struct {
         const ro = self.root.renderObject() orelse return error.NoRootRenderObject;
         const physical = self.viewport.toPhysical(self.dpr);
         _ = ro.layout(phantom.BoxConstraints.tightScaled(physical, self.dpr));
-        try ro.paint(&self.canvas, phantom.PhysicalOffset.zero);
+        try self.focus.paintWithPopup(ro, &self.canvas, self.owner.popup);
         if (self.strict and !self.sink.ok()) return error.PhantomFault;
     }
 
@@ -259,7 +259,16 @@ pub const Harness = struct {
     pub fn rasterize(self: *Harness) !Raster {
         try prism_backend.requireRaster(self.gpa, std.testing.io);
         const sel = prism.drivers.createBestDevice(self.gpa, std.testing.io) orelse return error.NoPrismDevice;
-        const dev = sel.device;
+        return self.rasterizeOn(sel.device, false);
+    }
+
+    /// Rasterize using a specific Prism driver for reproducible captures.
+    pub fn rasterizeWithDriver(self: *Harness, io: std.Io, name: []const u8, flip_y: bool) !Raster {
+        const driver = prism.drivers.select(name, io) orelse return error.NoPrismDevice;
+        return self.rasterizeOn(try driver.createDevice(self.gpa, io), flip_y);
+    }
+
+    fn rasterizeOn(self: *Harness, dev: prism.Device, flip_y: bool) !Raster {
         // Ownership transfers to the returned Raster on success; on any error below,
         // free the device (and target once created) here so tests do not leak.
         errdefer dev.deinit();
@@ -272,6 +281,7 @@ pub const Harness = struct {
         defer ctx.deinit();
         var backend = try prism_backend.PrismBackend.init(dev, self.gpa);
         defer backend.deinit();
+        backend.flip_y = flip_y;
         try backend.render(ctx, target, physical, self.canvas.list, phantom.ColorScheme.tokyoNight().bg);
         const px = try dev.mapResource(target);
         return .{ .gpa = self.gpa, .device = dev, .target = target, .pixels = px, .width = w, .height = h };
@@ -788,7 +798,6 @@ test "primary Button display list: filled blue rounded rect painted behind label
 // hover = mix(blue, black, 0.1) means each channel = blue_ch * 0.9
 // pressed = mix(blue, black, 0.2) means each channel = blue_ch * 0.8
 const theme_blue = phantom.theme.hex("#7aa2f7");
-const theme_bg = phantom.theme.hex("#1a1b26");
 const black_color = phantom.Color{ .r = 0, .g = 0, .b = 0, .a = 1 };
 
 fn approxEq(a: f32, b: f32) bool {
@@ -893,8 +902,7 @@ test "Harness.moveAt: disabled Button ignores hover and tap does not fire on_tap
     t.viewport = .{ .width = 200, .height = 100 };
     try t.pump();
 
-    // Compute disabled color: mix(blue, bg, 0.6)
-    const expected_disabled = phantom.geometry.Color.mix(theme_blue, theme_bg, 0.6);
+    const expected_disabled = phantom.theme.defaultTheme(t.owner).color(.disabled);
 
     // Disabled color on base pump
     {

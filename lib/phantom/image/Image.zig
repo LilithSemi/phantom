@@ -10,6 +10,19 @@ fn newCacheId() usize {
     return next_cache_id.fetchAdd(1, .monotonic);
 }
 
+/// A native texture identity for a single immutable encoded asset. Reuse it
+/// when the asset is remounted. Do not share a cache across different assets.
+pub const Cache = struct {
+    id: std.atomic.Value(usize) = .init(0),
+
+    pub fn get(self: *Cache) usize {
+        const existing = self.id.load(.monotonic);
+        if (existing != 0) return existing;
+        const fresh = newCacheId();
+        return self.id.cmpxchgStrong(0, fresh, .monotonic, .monotonic) orelse fresh;
+    }
+};
+
 pub const Format = enum { png, jpeg, svg, unknown };
 
 /// Sniff the image format from the leading magic bytes.

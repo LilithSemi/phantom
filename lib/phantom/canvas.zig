@@ -7,6 +7,12 @@ pub const Canvas = struct {
     gpa: std.mem.Allocator,
     list: dl.DisplayList = .{},
     sink: ?*FaultSink = null,
+    /// The backend will publish a separate accessibility snapshot for the frame.
+    accessibility_enabled: bool = false,
+    accessibility_hidden: bool = false,
+    opacity: f32 = 1,
+    inert: bool = false,
+    tooltip: ?@import("widgets/tooltip.zig").Request = null,
 
     pub fn init(gpa: std.mem.Allocator) Canvas {
         return .{ .gpa = gpa };
@@ -16,29 +22,45 @@ pub const Canvas = struct {
     }
     pub fn clear(self: *Canvas) void {
         self.list.clear();
+        self.tooltip = null;
     }
+    fn tint(self: *const Canvas, color: geom.Color) geom.Color {
+        var result = color;
+        result.a *= self.opacity;
+        return result;
+    }
+
     pub fn fillRRect(self: *Canvas, rect: geom.PhysicalRect, radius: f32, color: geom.Color) !void {
-        try self.list.append(self.gpa, .{ .rrect = .{ .rect = rect, .radius = radius, .color = color } });
+        try self.list.append(self.gpa, .{ .rrect = .{ .rect = rect, .radius = radius, .color = self.tint(color) } });
     }
 
     pub fn strokeRRect(self: *Canvas, rect: geom.PhysicalRect, radius: f32, width: f32, color: geom.Color) !void {
-        try self.list.append(self.gpa, .{ .rrect = .{ .rect = rect, .radius = radius, .color = color, .stroke_width = width } });
+        try self.list.append(self.gpa, .{ .rrect = .{ .rect = rect, .radius = radius, .color = self.tint(color), .stroke_width = width } });
     }
 
     pub fn fillRRectStates(self: *Canvas, rect: geom.PhysicalRect, radius: f32, base: geom.Color, hover: geom.Color, active: geom.Color) !void {
-        try self.list.append(self.gpa, .{ .rrect = .{ .rect = rect, .radius = radius, .color = base, .hover_color = hover, .active_color = active } });
+        try self.list.append(self.gpa, .{ .rrect = .{ .rect = rect, .radius = radius, .color = self.tint(base), .hover_color = if (self.inert) null else self.tint(hover), .active_color = if (self.inert) null else self.tint(active) } });
     }
 
     pub fn strokeRRectStates(self: *Canvas, rect: geom.PhysicalRect, radius: f32, width: f32, base: geom.Color, hover: geom.Color, active: geom.Color) !void {
-        try self.list.append(self.gpa, .{ .rrect = .{ .rect = rect, .radius = radius, .color = base, .stroke_width = width, .hover_color = hover, .active_color = active } });
+        try self.list.append(self.gpa, .{ .rrect = .{ .rect = rect, .radius = radius, .color = self.tint(base), .stroke_width = width, .hover_color = if (self.inert) null else self.tint(hover), .active_color = if (self.inert) null else self.tint(active) } });
     }
 
     pub fn drawText(self: *Canvas, run: dl.TextRun) !void {
-        try self.list.append(self.gpa, .{ .text = run });
+        var text = run;
+        text.color = self.tint(run.color);
+        text.accessibility_hidden = self.accessibility_hidden or run.accessibility_hidden;
+        try self.list.append(self.gpa, .{ .text = text });
     }
 
     pub fn pushScroll(self: *Canvas, region: dl.ScrollRegion) !void {
-        try self.list.append(self.gpa, .{ .push_scroll = region });
+        var scroll = region;
+        scroll.inert = scroll.inert or self.inert;
+        if (scroll.scrollbar) |colors| scroll.scrollbar = .{
+            .thumb = self.tint(colors.thumb),
+            .track = self.tint(colors.track),
+        };
+        try self.list.append(self.gpa, .{ .push_scroll = scroll });
     }
 
     pub fn popScroll(self: *Canvas) !void {
@@ -56,15 +78,22 @@ pub const Canvas = struct {
     }
 
     pub fn drawImage(self: *Canvas, prim: dl.ImagePrimitive) !void {
-        try self.list.append(self.gpa, .{ .image = prim });
+        var layer = prim;
+        layer.opacity *= self.opacity;
+        try self.list.append(self.gpa, .{ .image = layer });
     }
 
     pub fn drawTexture(self: *Canvas, prim: dl.TexturePrimitive) !void {
-        try self.list.append(self.gpa, .{ .texture = prim });
+        var layer = prim;
+        layer.opacity *= self.opacity;
+        try self.list.append(self.gpa, .{ .texture = layer });
     }
 
     pub fn drawIcon(self: *Canvas, prim: dl.IconPrimitive) !void {
-        try self.list.append(self.gpa, .{ .icon = prim });
+        var icon = prim;
+        icon.color = self.tint(prim.color);
+        if (self.accessibility_hidden) icon.label = null;
+        try self.list.append(self.gpa, .{ .icon = icon });
     }
 };
 

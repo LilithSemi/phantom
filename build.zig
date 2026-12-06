@@ -1010,6 +1010,7 @@ pub fn build(b: *std.Build) void {
     phantom.addImport("lattice", lattice_dep.module("lattice"));
     phantom.addImport("prism", prism_dep.module("prism"));
     if (target.result.os.tag == .linux and !target.result.abi.isAndroid()) {
+        phantom.addImport("wayland", lattice_dep.module("lattice").import_table.get("wayland").?);
         const dbus_dep = b.dependency("dbus", .{
             .target = target,
             .optimize = optimize,
@@ -1027,7 +1028,7 @@ pub fn build(b: *std.Build) void {
 
     const tests = b.addTest(.{ .root_module = phantom, .filters = test_filters });
     const run_tests = b.addRunArtifact(tests);
-    const test_step = b.step("test", "Run Phantom unit tests");
+    const test_step = b.step("test", "Run Phantom tests");
     test_step.dependOn(&run_tests.step);
 
     const meta_tests = b.addTest(.{
@@ -1039,6 +1040,34 @@ pub fn build(b: *std.Build) void {
         .filters = test_filters,
     });
     test_step.dependOn(&b.addRunArtifact(meta_tests).step);
+
+    // These references exercise a native Linux software-rendered frame.
+    const has_software = if (gpu_drivers) |drivers| blk: {
+        var names = std.mem.splitScalar(u8, drivers, ',');
+        while (names.next()) |name| {
+            if (std.mem.eql(u8, std.mem.trim(u8, name, " "), "software")) break :blk true;
+        }
+        break :blk false;
+    } else true;
+    if (test_filters.len == 0 and target.query.isNative() and target.result.os.tag == .linux and
+        !target.result.abi.isAndroid() and has_software)
+    {
+        const visual_checks = b.addExecutable(.{
+            .name = "gallery-visual-checks",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("examples/app/src/visual_checks.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "phantom", .module = phantom }},
+            }),
+        });
+        const run_visual_checks = b.addRunArtifact(visual_checks);
+        run_visual_checks.setCwd(b.path("."));
+        run_visual_checks.has_side_effects = true;
+        run_visual_checks.addDirectoryArg2(b.path("examples/app/visual-tests/native-baselines"), .{ .make_absolute = true });
+        run_visual_checks.addDirectoryArg2(b.graph.path(.install_prefix, "visual-tests/native"), .{ .make_absolute = true });
+        test_step.dependOn(&run_visual_checks.step);
+    }
 
     // run-hello: the padded blue box in a real Lattice window (Wayland, else headless).
     const hello = b.addExecutable(.{

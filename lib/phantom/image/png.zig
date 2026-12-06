@@ -160,7 +160,7 @@ pub fn inflateZlib(gpa: std.mem.Allocator, zlib_bytes: []const u8, size_hint: us
 
 // TEST-ONLY: compress raw bytes into a zlib stream using std.compress.flate.Compress.
 // Not called from production code. Used solely for round-trip tests.
-fn deflateZlibForTest(gpa: std.mem.Allocator, raw: []const u8) ![]u8 {
+fn deflateZlib(gpa: std.mem.Allocator, raw: []const u8) ![]u8 {
     // Compress.init asserts output.buffer.len > 8, so allocate upfront.
     var aw = try std.Io.Writer.Allocating.initCapacity(gpa, raw.len + 128);
     errdefer aw.deinit();
@@ -175,7 +175,7 @@ test "inflateZlib round-trips a deflated buffer" {
     const gpa = std.testing.allocator;
     const piece = "hello png world, the quick brown fox";
     const raw = piece ++ piece ++ piece ++ piece;
-    const z = try deflateZlibForTest(gpa, raw);
+    const z = try deflateZlib(gpa, raw);
     defer gpa.free(z);
     const out = try inflateZlib(gpa, z, raw.len);
     defer gpa.free(out);
@@ -480,11 +480,11 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8) DecodeError!Decoded {
     return Decoded{ .rgba = rgba, .width = w, .height = h };
 }
 
-// TEST-ONLY: build a minimal valid PNG from raw RGBA pixels.
-// Prepends a None(0) filter byte to each row, deflates via deflateZlibForTest,
-// and assembles: signature + IHDR + IDAT + IEND.
-fn encodeRgbaPngForTest(gpa: std.mem.Allocator, rgba: []const u8, w: u32, h: u32) ![]u8 {
-    const row_bytes: usize = @as(usize, w) * 4;
+/// Encode tightly packed RGBA8 pixels as a PNG. The caller owns the result.
+pub fn encodeRgba(gpa: std.mem.Allocator, rgba: []const u8, w: u32, h: u32) ![]u8 {
+    const row_bytes = try std.math.mul(usize, w, 4);
+    const pixel_bytes = try std.math.mul(usize, row_bytes, h);
+    if (w == 0 or h == 0 or rgba.len != pixel_bytes) return error.InvalidRgbaDimensions;
 
     // Build filtered image data: prepend 0x00 (None) filter to each row.
     var filtered: std.ArrayList(u8) = .empty;
@@ -497,7 +497,7 @@ fn encodeRgbaPngForTest(gpa: std.mem.Allocator, rgba: []const u8, w: u32, h: u32
     defer gpa.free(filtered_bytes);
 
     // Deflate the filtered data.
-    const zlib = try deflateZlibForTest(gpa, filtered_bytes);
+    const zlib = try deflateZlib(gpa, filtered_bytes);
     defer gpa.free(zlib);
 
     // Assemble the PNG byte stream.
@@ -525,7 +525,7 @@ fn encodeRgbaPngForTest(gpa: std.mem.Allocator, rgba: []const u8, w: u32, h: u32
 test "decode round-trips a synthetic 2x2 RGBA PNG" {
     const gpa = std.testing.allocator;
     const px = [_]u8{ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 128 };
-    const png_bytes = try encodeRgbaPngForTest(gpa, &px, 2, 2);
+    const png_bytes = try encodeRgba(gpa, &px, 2, 2);
     defer gpa.free(png_bytes);
     const d = try decode(gpa, png_bytes);
     defer gpa.free(d.rgba);
@@ -556,7 +556,7 @@ fn encodePalettePngForTest(gpa: std.mem.Allocator) ![]u8 {
     // Pixel indices: row of 2 pixels (width=2, height=1, bpp=1).
     // Filtered: 1 filter byte (0=None) + 2 index bytes.
     const filtered = [_]u8{ 0, 0, 1 };
-    const zlib = try deflateZlibForTest(gpa, &filtered);
+    const zlib = try deflateZlib(gpa, &filtered);
     defer gpa.free(zlib);
 
     var buf: std.ArrayList(u8) = .empty;

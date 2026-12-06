@@ -178,10 +178,110 @@ const Batcher = struct {
     /// Set the scissor for later draws. Closes the open run so draws already
     /// recorded keep the scissor they were built under.
     fn setScissor(self: *Batcher, rect: ?hal.ScissorRect) Error!void {
+        if (std.meta.eql(self.scissor, rect)) return;
         try self.flush();
         self.scissor = rect;
     }
+
+    fn clipGeometry(self: *Batcher, viewport: geom.PhysicalSize, flip_y: bool) !void {
+        for (self.draws.items) |draw| {
+            if (draw.scissor != null) break;
+        } else return;
+
+        var rects: std.ArrayList(Vtx) = .empty;
+        errdefer rects.deinit(self.gpa);
+        var textured: std.ArrayList(TVtx) = .empty;
+        errdefer textured.deinit(self.gpa);
+        for (self.draws.items) |*draw| {
+            const start = draw.start;
+            const end = start + draw.count;
+            switch (draw.kind) {
+                .rect => {
+                    draw.start = @intCast(rects.items.len);
+                    try appendClipped(Vtx, self.gpa, &rects, self.verts.items[start..end], draw.scissor, viewport, flip_y);
+                    draw.count = @as(u32, @intCast(rects.items.len)) - draw.start;
+                },
+                .text, .image => {
+                    draw.start = @intCast(textured.items.len);
+                    try appendClipped(TVtx, self.gpa, &textured, self.tverts.items[start..end], draw.scissor, viewport, flip_y);
+                    draw.count = @as(u32, @intCast(textured.items.len)) - draw.start;
+                },
+            }
+        }
+        self.verts.deinit(self.gpa);
+        self.tverts.deinit(self.gpa);
+        self.verts = rects;
+        self.tverts = textured;
+    }
 };
+
+/// Clip in the same coordinate space as the submitted vertices so clipping
+/// stays consistent on devices with different scissor and framebuffer origins.
+/// Interpolating the attributes preserves glyph UVs and rounded rectangle
+/// coordinates along the newly cut edges.
+fn appendClipped(comptime Vertex: type, gpa: std.mem.Allocator, out: *std.ArrayList(Vertex), vertices: []const Vertex, scissor: ?hal.ScissorRect, viewport: geom.PhysicalSize, flip_y: bool) !void {
+    const rect = scissor orelse return out.appendSlice(gpa, vertices);
+    if (rect.width == 0 or rect.height == 0) return;
+    const x: f32 = @floatFromInt(rect.x);
+    const y: f32 = @floatFromInt(rect.y);
+    const start = toClip(x, y, viewport, flip_y);
+    const end = toClip(x + @as(f32, @floatFromInt(rect.width)), y + @as(f32, @floatFromInt(rect.height)), viewport, flip_y);
+    const bounds = [4]f32{ start[0], end[0], @min(start[1], end[1]), @max(start[1], end[1]) };
+    var offset: usize = 0;
+    while (offset < vertices.len) : (offset += 3) {
+        const triangle = vertices[offset..][0..3];
+        const min_x = @min(triangle[0].x, triangle[1].x, triangle[2].x);
+        const max_x = @max(triangle[0].x, triangle[1].x, triangle[2].x);
+        const min_y = @min(triangle[0].y, triangle[1].y, triangle[2].y);
+        const max_y = @max(triangle[0].y, triangle[1].y, triangle[2].y);
+        if (max_x <= bounds[0] or min_x >= bounds[1] or max_y <= bounds[2] or min_y >= bounds[3]) continue;
+        if (min_x >= bounds[0] and max_x <= bounds[1] and min_y >= bounds[2] and max_y <= bounds[3]) {
+            try out.appendSlice(gpa, triangle);
+            continue;
+        }
+
+        // A triangle clipped by four planes can have at most seven vertices.
+        var buffers: [2][8]Vertex = undefined;
+        @memcpy(buffers[0][0..3], triangle);
+        var count: usize = 3;
+        for (bounds, 0..) |edge, side| {
+            if (count < 3) break;
+            const input = buffers[side % 2][0..count];
+            const output = &buffers[(side + 1) % 2];
+            count = 0;
+            var previous = input[input.len - 1];
+            var previous_pos = if (side < 2) previous.x else previous.y;
+            var previous_inside = if (side % 2 == 0) previous_pos >= edge else previous_pos <= edge;
+            for (input) |current| {
+                const pos = if (side < 2) current.x else current.y;
+                const inside = if (side % 2 == 0) pos >= edge else pos <= edge;
+                if (inside != previous_inside) {
+                    const t = (edge - previous_pos) / (pos - previous_pos);
+                    var point: Vertex = undefined;
+                    inline for (@typeInfo(Vertex).@"struct".field_names) |name| {
+                        const a = @field(previous, name);
+                        @field(point, name) = a + t * (@field(current, name) - a);
+                    }
+                    if (side < 2) point.x = edge else point.y = edge;
+                    output[count] = point;
+                    count += 1;
+                }
+                if (inside) {
+                    output[count] = current;
+                    count += 1;
+                }
+                previous = current;
+                previous_pos = pos;
+                previous_inside = inside;
+            }
+        }
+        if (count < 3) continue;
+        const polygon = buffers[0][0..count];
+        for (1..count - 1) |index| {
+            try out.appendSlice(gpa, &.{ polygon[0], polygon[index], polygon[index + 1] });
+        }
+    }
+}
 
 /// The scissor for `rect` in framebuffer pixels, with `off` (the open scroll
 /// offset) taken out, exactly as `appendQuad` takes it out of a rect's vertices.
@@ -405,6 +505,8 @@ pub const PrismBackend = struct {
     }
 
     fn ensureImageTexture(self: *PrismBackend, img: *image_mod.Image) !?*hal.Resource {
+        const key = img.cache_id;
+        if (self.image_textures.get(key)) |t| return t;
         // Decode on demand. On corrupt or unsupported format we soft-skip (return null)
         // rather than propagating an error: a missing image should never crash the frame.
         // PrismBackend has no FaultSink reference in v1, so we skip silently here.
@@ -412,8 +514,6 @@ pub const PrismBackend = struct {
             return null;
         };
         const rgba = img.rgba orelse return null;
-        const key = img.cache_id;
-        if (self.image_textures.get(key)) |t| return t;
         const tex = try self.device.createResource(.{ .image = .{ .width = img.width, .height = img.height, .format = .rgba8_unorm, .usage = .{ .sampled = true } } });
         errdefer self.device.destroyResource(tex);
         const dst = try self.device.mapResource(tex);
@@ -497,38 +597,33 @@ pub const PrismBackend = struct {
         defer batch.deinit();
 
         var cur_off = geom.PhysicalOffset.zero;
-        // The scissor each open clip inherited, so a pop restores exactly what
-        // was in force before its push rather than clearing the scissor outright.
-        var clip_stack: std.ArrayList(?hal.ScissorRect) = .empty;
-        defer clip_stack.deinit(self.gpa);
+        const Region = struct {
+            scissor: ?hal.ScissorRect,
+            offset: geom.PhysicalOffset,
+        };
+        var regions: std.ArrayList(Region) = .empty;
+        defer regions.deinit(self.gpa);
         for (list.primitives.items) |p| switch (p) {
             .push_clip => |cr| {
-                try clip_stack.append(self.gpa, batch.scissor);
+                try regions.append(self.gpa, .{ .scissor = batch.scissor, .offset = cur_off });
                 // The radius is dropped: a rounded scissor needs a clip term in
                 // every fragment shader, and this pass has none. The bounding
                 // rectangle still cuts a child at the boundary.
                 try batch.setScissor(intersectScissor(batch.scissor, scissorFor(cr.rect, cur_off, viewport)));
             },
-            .pop_clip => {
-                // A pop with no push is a malformed display list, a runtime fault
-                // and not a programmer error, so it falls back to no scissor.
-                try batch.setScissor(clip_stack.pop() orelse null);
-            },
             .push_scroll => |sr| {
-                // A region that covers the whole framebuffer clips nothing, so skip the
-                // scissor for it (the framebuffer already bounds the draw). This both is
-                // a no-op-scissor optimization AND keeps a full-window ScrollView (the
-                // common case) off the driver's scissor path entirely. Only a partial
-                // region (smaller than the framebuffer) gets a real scissor rect.
-                const full = sr.viewport.x <= 0 and sr.viewport.y <= 0 and
-                    sr.viewport.x + sr.viewport.width >= viewport.width and
-                    sr.viewport.y + sr.viewport.height >= viewport.height;
-                try batch.setScissor(if (full) null else scissorFor(sr.viewport, .zero, viewport));
-                cur_off = sr.offset;
+                try regions.append(self.gpa, .{ .scissor = batch.scissor, .offset = cur_off });
+                const rect = scissorFor(sr.viewport, cur_off, viewport);
+                const full = rect.x == 0 and rect.y == 0 and
+                    @as(f32, @floatFromInt(rect.width)) == viewport.width and
+                    @as(f32, @floatFromInt(rect.height)) == viewport.height;
+                if (!full) try batch.setScissor(intersectScissor(batch.scissor, rect));
+                cur_off = cur_off.add(sr.offset);
             },
-            .pop_scroll => {
-                try batch.setScissor(null);
-                cur_off = geom.PhysicalOffset.zero;
+            .pop_scroll, .pop_clip => {
+                const inherited = regions.pop() orelse Region{ .scissor = null, .offset = .zero };
+                try batch.setScissor(inherited.scissor);
+                cur_off = inherited.offset;
             },
             .rrect => |r| {
                 try batch.begin(.rect);
@@ -699,6 +794,7 @@ pub const PrismBackend = struct {
             },
         };
         try batch.flush();
+        try batch.clipGeometry(viewport, self.flip_y);
 
         // A fresh vertex buffer per frame, destroyed after submit below. This assumes
         // submit is synchronous (the driver consumes/copies the vertices before returning),
@@ -730,33 +826,14 @@ pub const PrismBackend = struct {
         try cb.setRenderTarget(target);
         try cb.clear(.{ .r = bg.r, .g = bg.g, .b = bg.b, .a = bg.a });
 
-        // Only touch the scissor when SOME draw actually needs a sub-framebuffer clip.
-        // If nothing needs clipping (no regions, or every region covers the whole
-        // framebuffer), no setScissor is issued at all: the per-region -offset is already
-        // baked into the vertices, so non-scroll and full-window-scroll apps stay entirely
-        // off the driver's scissor path.
-        var any_scissor = false;
-        for (batch.draws.items) |d| {
-            if (d.scissor != null) {
-                any_scissor = true;
-                break;
-            }
-        }
-
         // The command stream keeps pipeline, texture and vertex-buffer state between
         // draws, so re-bind only when one of them changes. Two draws split apart purely
         // by a scissor change then cost one extra command, not four.
         var bound_pipeline: ?*hal.Pipeline = null;
         var bound_texture: ?*hal.Resource = null;
         var bound_vbuf: ?*hal.Resource = null;
-        var bound_scissor: ?hal.ScissorRect = null;
-        var scissor_bound = false;
         for (batch.draws.items) |d| {
-            if (any_scissor and (!scissor_bound or !std.meta.eql(bound_scissor, d.scissor))) {
-                try cb.setScissor(d.scissor);
-                bound_scissor = d.scissor;
-                scissor_bound = true;
-            }
+            if (d.count == 0) continue;
             const pipeline = switch (d.kind) {
                 .rect => self.pipeline,
                 .text => self.text_pipeline,
@@ -797,7 +874,6 @@ pub const PrismBackend = struct {
             }
             try cb.draw(d.count, d.start);
         }
-        if (any_scissor) try cb.setScissor(null);
 
         try ctx.submit(cb);
     }
@@ -1001,6 +1077,61 @@ test "PrismBackend renders a TextRun; glyph pixels appear on the target" {
         if (px[i] > 40) lit += 1;
     }
     try std.testing.expect(lit > 10); // the glyph drew some lit pixels
+}
+
+test "a nested scroll keeps its enclosing clip when it covers the framebuffer" {
+    const gpa = std.testing.allocator;
+    try requireRaster(gpa, std.testing.io);
+    const selected = prism.drivers.createBestDevice(gpa, std.testing.io) orelse return error.NoPrismDevice;
+    defer selected.device.deinit();
+    const device = selected.device;
+    const context = try device.createContext();
+    defer context.deinit();
+    var backend = try PrismBackend.init(device, gpa);
+    defer backend.deinit();
+    var font = try text.Font.load(gpa, text.builtin.neuropol_bytes);
+    defer font.deinit(gpa);
+
+    const side = 64;
+    const viewport = geom.PhysicalSize{ .width = side, .height = side };
+    const target = try device.createResource(.{ .image = .{
+        .width = side,
+        .height = side,
+        .format = .rgba8_unorm,
+        .usage = .{ .render_target = true },
+    } });
+    defer device.destroyResource(target);
+    var list = dl.DisplayList{};
+    defer list.deinit(gpa);
+    try list.append(gpa, .{ .push_clip = .{ .rect = .{ .x = 0, .y = 24, .width = side, .height = 16 } } });
+    try list.append(gpa, .{ .push_scroll = .{
+        .viewport = .{ .x = 0, .y = 0, .width = side, .height = side },
+        .offset = .zero,
+        .content = viewport,
+    } });
+    const glyphs = [_]dl.PositionedGlyph{.{ .cp = 'A', .x = 0, .y = 40 }};
+    try list.append(gpa, .{ .text = .{
+        .glyphs = &glyphs,
+        .text = "A",
+        .font = &font,
+        .size = 48,
+        .color = geom.Color.rgb(1, 1, 1),
+        .origin = .{ .x = 8, .y = 8 },
+    } });
+    try list.append(gpa, .{ .pop_scroll = {} });
+    try list.append(gpa, .{ .pop_clip = {} });
+
+    try backend.render(context, target, viewport, list, geom.Color.rgb(0, 0, 0));
+    const pixels = try device.mapResource(target);
+    var inside: usize = 0;
+    for (0..side) |row| {
+        for (pixels[row * side * 4 ..][0 .. side * 4], 0..) |channel, column| {
+            if (column % 4 != 0 or channel <= 40) continue;
+            try std.testing.expect(row >= 24 and row < 40);
+            inside += 1;
+        }
+    }
+    try std.testing.expect(inside > 10);
 }
 
 fn litEdges(gpa: std.mem.Allocator, italic: bool, underline: bool) !struct { top_left: u32, bottom_left: u32, bottom_row_lit: u32 } {

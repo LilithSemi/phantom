@@ -455,8 +455,12 @@ const wrap = (f) => (jspi ? WebAssembly.promising(f) : f);
 const ex = instance.exports;
 const w = {
   init: wrap(ex.init), tick: wrap(ex.tick), resize: wrap(ex.resize),
-  dispatchTap: wrap(ex.dispatchTap), dispatchKey: wrap(ex.dispatchKey),
+  dispatchHover: wrap(ex.dispatchHover),
+  dispatchTap: wrap(ex.dispatchTap), dispatchDrag: wrap(ex.dispatchDrag), dispatchKey: wrap(ex.dispatchKey),
+  dispatchContextMenu: wrap(ex.dispatchContextMenu),
   dispatchChar: wrap(ex.dispatchChar), dispatchText: wrap(ex.dispatchText),
+  accessibilityAction: wrap(ex.accessibilityAction), accessibilityText: wrap(ex.accessibilityText),
+  accessibilityValue: wrap(ex.accessibilityValue),
   locationChanged: wrap(ex.locationChanged), serverEvent: wrap(ex.serverEvent),
   scrollChanged: wrap(ex.scrollChanged),
   filePicked: wrap(ex.filePicked),
@@ -488,7 +492,91 @@ const app = await w.init(documentHandle, bodyHandle, windowHandle, rootFont());
 const reportLifecycle = () => enter(() => w.lifecycleChanged(app, document.visibilityState === "visible" ? 1 : 0));
 document.addEventListener("visibilitychange", reportLifecycle);
 await reportLifecycle();
-document.body.addEventListener("click", (e) => enter(() => w.dispatchTap(app, e.clientX, e.clientY)));
+const semanticsTarget = (target) => target instanceof Element
+  ? target.closest("[data-phantom-semantic-id]")
+  : null;
+const a11yId = (node) => Number(node.dataset.phantomSemanticId);
+const semanticText = (node) => node?.hasAttribute("data-phantom-value");
+let composingField = null;
+const accessibilityQueue = [];
+
+// Native controls expose the widget tree to the browser accessibility API.
+// The framework still owns focus and text, so keep the native controls in sync
+// as a frame rebuilds without adding a second tab order or visible editor.
+const syncAccessibility = () => {
+  for (const field of document.querySelectorAll("[data-phantom-value]")) {
+    if (field === composingField) continue;
+    if (field.value !== field.dataset.phantomValue) field.value = field.dataset.phantomValue;
+  }
+  for (const slider of document.querySelectorAll("[data-phantom-range]")) {
+    const value = Number(slider.dataset.phantomRange);
+    if (slider.valueAsNumber !== value) slider.valueAsNumber = value;
+  }
+  const focused = document.querySelector('[data-phantom-focused="true"]');
+  if (focused) {
+    if (document.activeElement !== focused) focused.focus({ preventScroll: true });
+  } else if (semanticsTarget(document.activeElement)) {
+    document.activeElement.blur();
+  }
+};
+document.body.addEventListener("focusin", (e) => {
+  const node = semanticsTarget(e.target);
+  if (node && node.dataset.phantomFocused !== "true") {
+    accessibilityQueue.push(() => w.accessibilityAction(app, a11yId(node), 0));
+  }
+});
+let mousePress = null;
+let mouseActive = false;
+let editingDrag = false;
+let pendingHover;
+window.addEventListener("pointerdown", (e) => {
+  if (e.pointerType !== "mouse" || e.button !== 0 || semanticsTarget(e.target)) return;
+  mouseActive = true;
+  mousePress = enter(() => w.dispatchDrag(app, e.clientX, e.clientY, 0)).then((used) => {
+    editingDrag = mouseActive && used;
+    return used;
+  });
+});
+document.addEventListener("selectstart", (e) => {
+  if (editingDrag) e.preventDefault();
+});
+window.addEventListener("pointermove", async (e) => {
+  if (e.pointerType !== "mouse") return;
+  if (!mouseActive) {
+    pendingHover = [e.clientX, e.clientY, 1];
+    return;
+  }
+  if (!await mousePress || !mouseActive) return;
+  await enter(() => w.dispatchDrag(app, e.clientX, e.clientY, 1));
+});
+const endMouseDrag = async (e) => {
+  if (e.pointerType !== "mouse" || !mouseActive) return;
+  mouseActive = false;
+  editingDrag = false;
+  if (await mousePress) await enter(() => w.dispatchDrag(app, e.clientX, e.clientY, e.type === "pointercancel" ? 3 : 2));
+};
+window.addEventListener("pointerup", endMouseDrag);
+window.addEventListener("pointercancel", endMouseDrag);
+document.documentElement.addEventListener("pointerleave", () => { pendingHover = [0, 0, 0]; });
+window.addEventListener("blur", () => { pendingHover = [0, 0, 0]; });
+document.body.addEventListener("contextmenu", (e) => {
+  if (busy || !ex.hasContextMenu(app, e.clientX, e.clientY)) return;
+  e.preventDefault();
+  enter(() => w.dispatchContextMenu(app, e.clientX, e.clientY));
+});
+document.body.addEventListener("click", async (e) => {
+  const press = mousePress;
+  mousePress = null;
+  if (e.pointerType === "mouse" && e.detail > 0 && await press) return;
+  const node = semanticsTarget(e.target);
+  if (node) {
+    if (node.hasAttribute("data-phantom-activate")) {
+      accessibilityQueue.push(() => w.accessibilityAction(app, a11yId(node), 1));
+    }
+    return;
+  }
+  enter(() => w.dispatchTap(app, e.clientX, e.clientY));
+});
 
 // The keyboard. These numbers are X11 keysyms, which is what
 // phantom.input.Keysym holds: the wasm side takes each one as it is, so
@@ -497,7 +585,7 @@ const KEYSYMS = {
   Backspace: 0xff08, Tab: 0xff09, Enter: 0xff0d, Escape: 0xff1b,
   Home: 0xff50, ArrowLeft: 0xff51, ArrowUp: 0xff52, ArrowRight: 0xff53,
   ArrowDown: 0xff54, PageUp: 0xff55, PageDown: 0xff56, End: 0xff57,
-  Insert: 0xff63, Delete: 0xffff,
+  Insert: 0xff63, ContextMenu: 0xff67, Delete: 0xffff,
   F1: 0xffbe, F2: 0xffbf, F3: 0xffc0, F4: 0xffc1, F5: 0xffc2, F6: 0xffc3,
   F7: 0xffc4, F8: 0xffc5, F9: 0xffc6, F10: 0xffc7, F11: 0xffc8, F12: 0xffc9,
   Shift: [0xffe1, 0xffe2], Control: [0xffe3, 0xffe4],
@@ -516,6 +604,8 @@ const onKey = (e, action) => {
   // and typing them would put the raw keys next to the word the IME
   // commits. keyCode 229 is what a browser sends while composing.
   if (e.isComposing || e.keyCode === 229) return;
+  // Let the browser deliver the actual clipboard contents in its paste event.
+  if (action !== 2 && !e.altKey && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v") return;
   const sym = keysymOf(e);
   // preventDefault has to be called during the event, and under JSPI
   // the dispatch answers with a promise, so its answer arrives too
@@ -561,11 +651,39 @@ window.addEventListener("paste", (e) => {
   // A paste is always the tree's to take when a field holds the
   // keyboard, and the answer under JSPI arrives too late to ask.
   if (ex.focusHeld(app) !== 0) e.preventDefault();
-  enter(() => sendText(e.clipboardData?.getData("text")));
+  const text = e.clipboardData?.getData("text/plain");
+  enter(() => sendText(text));
 });
 // The IME commits its finished word here, after the keys that composed it
 // went to the IME and never reached the page.
-window.addEventListener("compositionend", (e) => enter(() => sendText(e.data)));
+window.addEventListener("compositionstart", (e) => {
+  const node = semanticsTarget(e.target);
+  if (semanticText(node)) composingField = node;
+});
+window.addEventListener("compositionend", (e) => {
+  if (semanticText(semanticsTarget(e.target))) {
+    composingField = null;
+  } else {
+    enter(() => sendText(e.data));
+  }
+});
+document.body.addEventListener("input", (e) => {
+  const node = semanticsTarget(e.target);
+  if (node?.hasAttribute("data-phantom-range") && !node.disabled) {
+    const value = node.valueAsNumber;
+    if (Number.isFinite(value)) accessibilityQueue.push(() => w.accessibilityValue(app, a11yId(node), value));
+    return;
+  }
+  if (!semanticText(node) || e.isComposing || node.disabled) return;
+  const value = node.value;
+  accessibilityQueue.push(async () => {
+    const bytes = new TextEncoder().encode(value);
+    const ptr = bytes.length ? ex.textBuffer(bytes.length) : 0;
+    if (bytes.length && !ptr) return;
+    if (ptr) new Uint8Array(mem(), ptr, bytes.length).set(bytes);
+    return w.accessibilityText(app, a11yId(node), ptr, bytes.length);
+  });
+});
 
 // The back/forward buttons move the address bar and then fire this,
 // with no string to pass in: the wasm side reads the new location
@@ -614,8 +732,13 @@ const frame = (t) => {
     // Scroll reports drain first, so a server event handler that reads the
     // scroll offset this frame sees where the user scrolled, not stale state.
     await drainScrolls();
+    const hover = pendingHover;
+    pendingHover = undefined;
+    if (hover) await w.dispatchHover(app, ...hover);
     await drainEvents();
-    return w.tick(app, Date.now(), t);
+    for (const action of accessibilityQueue.splice(0)) await action();
+    await w.tick(app, Date.now(), t);
+    syncAccessibility();
   });
   requestAnimationFrame(frame);
 };

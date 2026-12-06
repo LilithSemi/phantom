@@ -13,6 +13,8 @@ const dl = phantom.display_list;
 const theme_mod = @import("../theme.zig");
 
 const RenderText = struct {
+    heading_focus: phantom.FocusHandlers = undefined,
+
     base: RenderObject,
     gpa: std.mem.Allocator,
     font: *Font,
@@ -34,6 +36,22 @@ const RenderText = struct {
     /// A pointer and not a copy, so a resize that changes the cell size reaches the
     /// next layout with no remount.
     text_metrics: *const mono.TextMetrics,
+
+    fn installHeading(self: *RenderText, level: ?phantom.semantics.HeadingLevel) void {
+        if (level) |heading_level| {
+            self.heading_focus = .{
+                .ctx = self,
+                .sequential = false,
+                .programmatic = true,
+                .node = &self.base,
+            };
+            self.base.focus = &self.heading_focus;
+            self.base.semantics = .{ .role = .heading, .name = self.text, .heading_level = heading_level };
+        } else {
+            self.base.focus = null;
+            self.base.semantics = null;
+        }
+    }
 
     fn layoutFn(base: *RenderObject, c: layout_mod.BoxConstraints) geom.PhysicalSize {
         const self: *RenderText = @fieldParentPtr("base", base);
@@ -104,6 +122,8 @@ const RenderText = struct {
 
 pub const Text = struct {
     text: []const u8,
+    /// Expose this text as a heading without changing its visual style.
+    heading_level: ?phantom.semantics.HeadingLevel = null,
     font: ?*Font = null,
     size: ?f32 = null,
     color: ?geom.Color = null,
@@ -148,6 +168,7 @@ pub const Text = struct {
                 .layoutFn = RenderText.layoutFn,
                 .paintFn = RenderText.paintFn,
                 .destroyFn = RenderText.destroyFn,
+                .semantics_label = text_copy,
             },
             .gpa = gpa,
             .font = r.font,
@@ -157,6 +178,7 @@ pub const Text = struct {
             .wrap = self.wrap,
             .text_metrics = &bctx.owner.text_metrics,
         };
+        ro.installHeading(self.heading_level);
         const el = try gpa.create(Element);
         el.* = .{
             .owner = bctx.owner,
@@ -178,6 +200,11 @@ pub const Text = struct {
         const new_text = try ro.gpa.dupe(u8, self.text);
         ro.gpa.free(ro.text);
         ro.text = new_text;
+        ro.base.semantics_label = new_text;
+        if (self.heading_level == null) {
+            if (ro.base.focus) |focus| el.owner.forgetFocus(focus);
+        }
+        ro.installHeading(self.heading_level);
         ro.font = r.font;
         ro.size = r.size;
         ro.color = r.color;

@@ -19,6 +19,7 @@ const RenderPointerListener = struct {
     on_down: ?*const fn (*anyopaque, PointerEvent) void,
     on_up: ?*const fn (*anyopaque, PointerEvent) void,
     on_move: ?*const fn (*anyopaque, PointerEvent) void,
+    on_cancel: ?*const fn (*anyopaque) void = null,
     user_ctx: *anyopaque,
 
     fn layoutFn(base: *RenderObject, c: layout.BoxConstraints) geom.PhysicalSize {
@@ -47,6 +48,10 @@ const RenderPointerListener = struct {
         const self: *RenderPointerListener = @ptrCast(@alignCast(ctx));
         if (self.on_up) |f| f(self.user_ctx, ev);
     }
+    fn cancelThunk(ctx: *anyopaque) void {
+        const self: *RenderPointerListener = @ptrCast(@alignCast(ctx));
+        if (self.on_cancel) |f| f(self.user_ctx);
+    }
     fn moveThunk(ctx: *anyopaque, ev: PointerEvent) void {
         const self: *RenderPointerListener = @ptrCast(@alignCast(ctx));
         if (self.on_move) |f| f(self.user_ctx, ev);
@@ -54,6 +59,9 @@ const RenderPointerListener = struct {
 };
 
 pub const Listener = struct {
+    /// Request press, move and release events on hosts that otherwise send taps.
+    captures_drag: bool = false,
+    on_pointer_cancel: ?*const fn (*anyopaque) void = null,
     on_pointer_down: ?*const fn (*anyopaque, PointerEvent) void = null,
     on_pointer_up: ?*const fn (*anyopaque, PointerEvent) void = null,
     on_pointer_move: ?*const fn (*anyopaque, PointerEvent) void = null,
@@ -69,9 +77,12 @@ pub const Listener = struct {
         ro.on_down = self.on_pointer_down;
         ro.on_up = self.on_pointer_up;
         ro.on_move = self.on_pointer_move;
+        ro.on_cancel = self.on_pointer_cancel;
         ro.user_ctx = self.ctx;
         ro.handlers = .{
             .ctx = ro,
+            .captures_drag = self.captures_drag,
+            .on_cancel = if (self.on_pointer_cancel != null) RenderPointerListener.cancelThunk else null,
             .on_down = if (self.on_pointer_down != null) RenderPointerListener.downThunk else null,
             .on_up = if (self.on_pointer_up != null) RenderPointerListener.upThunk else null,
             .on_move = if (self.on_pointer_move != null) RenderPointerListener.moveThunk else null,

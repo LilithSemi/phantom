@@ -423,20 +423,22 @@ fn renderAt(path: []const u8, base: []const u8) !Document {
 
 test "each route renders to its own markup" {
     const gpa = std.testing.allocator;
+    const status = ".p2{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}";
+    const markup = "<div class=\"p0\"><div class=\"p1\"></div><div class=\"p2\" role=\"status\" aria-atomic=\"true\"></div></div>";
     var home = try renderAt("/", "/");
     defer home.deinit(gpa);
-    try std.testing.expectEqualStrings("<div class=\"p0\"><div class=\"p1\"></div></div>", home.html);
+    try std.testing.expectEqualStrings(markup, home.html);
     try std.testing.expectEqualStrings("html,body{margin:0;background:rgb(26,27,38)}" ++
         ".p0{position:relative;width:7.5rem;height:5rem;background:rgb(26,27,38)}" ++
-        ".p1{position:absolute;left:0;top:0;width:7.5rem;height:5rem;border-radius:0;background:rgba(255,0,0,1)}", home.css);
+        ".p1{position:absolute;left:0;top:0;width:7.5rem;height:5rem;border-radius:0;background:rgba(255,0,0,1)}" ++ status, home.css);
     try std.testing.expectEqual(@as(usize, 0), home.fonts.len);
 
     var about = try renderAt("/about", "/");
     defer about.deinit(gpa);
-    try std.testing.expectEqualStrings("<div class=\"p0\"><div class=\"p1\"></div></div>", about.html);
+    try std.testing.expectEqualStrings(markup, about.html);
     try std.testing.expectEqualStrings("html,body{margin:0;background:rgb(26,27,38)}" ++
         ".p0{position:relative;width:7.5rem;height:5rem;background:rgb(26,27,38)}" ++
-        ".p1{position:absolute;left:0.625rem;top:0.625rem;width:6.25rem;height:3.75rem;border-radius:0;background:rgba(0,0,255,1)}", about.css);
+        ".p1{position:absolute;left:0.625rem;top:0.625rem;width:6.25rem;height:3.75rem;border-radius:0;background:rgba(0,0,255,1)}" ++ status, about.css);
 
     try std.testing.expect(!std.mem.eql(u8, home.css_path, about.css_path));
     try std.testing.expect(std.mem.startsWith(u8, home.css_path, "page-"));

@@ -9,6 +9,7 @@ const Element = widget.Element;
 /// A pointer target and the shift that moves a window point into the space of
 /// its `origin`. The shift is the sum of the scroll offsets above the target.
 pub const Target = struct {
+    element: *Element,
     handlers: *pointer.PointerHandlers,
     shift: geom.PhysicalOffset,
 };
@@ -26,9 +27,10 @@ pub fn hitTest(root: *Element, point: geom.PhysicalOffset) ?*pointer.PointerHand
 /// Like `hitTest`, and also gives the shift into the target's space.
 pub fn hitTarget(root: *Element, point: geom.PhysicalOffset) ?Target {
     var found: ?Target = null;
-    walk(root, point, .zero, &found, struct {
-        fn visit(f: *?Target, ro: *RenderObject, shift: geom.PhysicalOffset) void {
-            if (ro.pointer) |h| f.* = .{ .handlers = h, .shift = shift };
+    const layer = if (root.owner.popup) |popup| popup.element else root;
+    walk(layer, point, .zero, &found, struct {
+        fn visit(f: *?Target, el: *Element, ro: *RenderObject, shift: geom.PhysicalOffset) void {
+            if (ro.pointer) |h| f.* = .{ .element = el, .handlers = h, .shift = shift };
         }
     }.visit);
     return found;
@@ -41,12 +43,13 @@ fn walk(
     point: geom.PhysicalOffset,
     shift: geom.PhysicalOffset,
     ctx: anytype,
-    comptime visit: fn (@TypeOf(ctx), *RenderObject, geom.PhysicalOffset) void,
+    comptime visit: fn (@TypeOf(ctx), *Element, *RenderObject, geom.PhysicalOffset) void,
 ) void {
+    if (el.inert) return;
     var inner = shift;
     if (el.render_object) |ro| {
         const local = point.add(shift);
-        if (contains(ro.origin, ro.size, local)) visit(ctx, ro, shift);
+        if (contains(ro.origin, ro.size, local)) visit(ctx, el, ro, shift);
         inner = childShift(ro, local, shift) orelse return;
     }
     if (el.child) |c| walk(c, point, inner, ctx, visit);
@@ -76,7 +79,7 @@ fn contains(origin: geom.PhysicalOffset, size: geom.PhysicalSize, p: geom.Physic
 pub fn hitTestScroll(root: *Element, point: geom.PhysicalOffset) ?*pointer.PointerHandlers {
     var found: ?*pointer.PointerHandlers = null;
     walk(root, point, .zero, &found, struct {
-        fn visit(f: *?*pointer.PointerHandlers, ro: *RenderObject, _: geom.PhysicalOffset) void {
+        fn visit(f: *?*pointer.PointerHandlers, _: *Element, ro: *RenderObject, _: geom.PhysicalOffset) void {
             if (ro.pointer) |h| if (h.on_scroll != null) {
                 f.* = h;
             };
@@ -97,8 +100,9 @@ pub fn hitTestScroll(root: *Element, point: geom.PhysicalOffset) ?*pointer.Point
 /// an outer focusable panel is the one the user aimed at.
 pub fn hitTestFocus(root: *Element, point: geom.PhysicalOffset) ?*focus.FocusHandlers {
     var found: ?*focus.FocusHandlers = null;
-    walk(root, point, .zero, &found, struct {
-        fn visit(f: *?*focus.FocusHandlers, ro: *RenderObject, _: geom.PhysicalOffset) void {
+    const layer = if (root.owner.popup) |popup| popup.element else root;
+    walk(layer, point, .zero, &found, struct {
+        fn visit(f: *?*focus.FocusHandlers, _: *Element, ro: *RenderObject, _: geom.PhysicalOffset) void {
             if (ro.focus) |h| f.* = h;
         }
     }.visit);
@@ -130,6 +134,7 @@ pub const Keysym = enum(u32) {
     page_up = 0xFF55,
     page_down = 0xFF56,
     end = 0xFF57,
+    menu = 0xFF67,
     insert = 0xFF63,
     f1 = 0xFFBE,
     f2 = 0xFFBF,
@@ -267,15 +272,43 @@ pub const Dispatcher = struct {
     pressed_shift: geom.PhysicalOffset = .zero,
     hovered: ?*pointer.PointerHandlers = null,
     hovered_shift: geom.PhysicalOffset = .zero,
+    hover_point: ?geom.PhysicalOffset = null,
+
+    /// Recheck the latest pointer position against the mounted subtree.
+    pub fn isHoveredWithin(self: *const Dispatcher, element: *Element) bool {
+        const point = self.hover_point orelse return false;
+        var root = element;
+        while (root.parent) |parent| root = parent;
+        const target = hitTarget(root, point) orelse return false;
+        var current: ?*Element = target.element;
+        while (current) |node| : (current = node.parent) {
+            if (node == element) return true;
+        }
+        return false;
+    }
 
     pub fn down(self: *Dispatcher, root: *Element, point: geom.PhysicalOffset) void {
         const t = hitTarget(root, point) orelse {
             self.pressed = null;
+            if (root.owner.popup) |popup| {
+                const panel = popup.element.renderObject() orelse return;
+                if (!contains(panel.origin, panel.size, point)) popup.dismiss(popup.ctx);
+            }
             return;
         };
         self.pressed = t.handlers;
         self.pressed_shift = t.shift;
         if (t.handlers.on_down) |f| f(t.handlers.ctx, .{ .position = point.add(t.shift), .phase = .down });
+    }
+
+    pub fn contextMenu(root: *Element, point: geom.PhysicalOffset) bool {
+        if (root.owner.popup) |popup| {
+            popup.dismiss(popup.ctx);
+            return true;
+        }
+        const target = hitTarget(root, point) orelse return false;
+        const handler = target.handlers.on_context_menu orelse return false;
+        return handler(target.handlers.ctx, point.add(target.shift));
     }
     pub fn up(self: *Dispatcher, root: *Element, point: geom.PhysicalOffset) void {
         if (self.pressed) |hd| {
@@ -285,6 +318,8 @@ pub const Dispatcher = struct {
         _ = root;
     }
     pub fn move(self: *Dispatcher, root: *Element, point: geom.PhysicalOffset) void {
+        self.hover_point = point;
+        if (root.owner.focus) |manager| if (manager.tooltip) |tooltip| tooltip.pointerMoved(point);
         const t = hitTarget(root, point);
         const h = if (t) |hit| hit.handlers else null;
         const shift = if (t) |hit| hit.shift else geom.PhysicalOffset.zero;
@@ -302,7 +337,14 @@ pub const Dispatcher = struct {
         }
         if (h) |hd| if (hd.on_move) |f| f(hd.ctx, .{ .position = point.add(shift), .phase = .move });
     }
+
+    pub fn cancel(self: *Dispatcher) void {
+        const handler = self.pressed orelse return;
+        self.pressed = null;
+        if (handler.on_cancel) |callback| callback(handler.ctx);
+    }
     pub fn clearHover(self: *Dispatcher, point: geom.PhysicalOffset) void {
+        self.hover_point = null;
         if (self.hovered) |old| if (old.on_leave) |f| f(old.ctx, .{ .position = point.add(self.hovered_shift), .phase = .leave });
         self.hovered = null;
     }
@@ -321,13 +363,15 @@ pub const Dispatcher = struct {
     /// the delta. Does nothing if no scrollable is under the point.
     pub fn scroll(self: *Dispatcher, root: *Element, point: geom.PhysicalOffset, dx: f32, dy: f32) void {
         _ = self;
-        _ = deliverScroll(root, point, .zero, dx, dy);
+        const layer = if (root.owner.popup) |popup| popup.element else root;
+        _ = deliverScroll(layer, point, .zero, dx, dy);
     }
 };
 
 /// Visits children before the parent, and later siblings first, which is the
 /// order `hitTestScroll` ranks them in. Returns true once a view moves.
 fn deliverScroll(el: *Element, point: geom.PhysicalOffset, shift: geom.PhysicalOffset, dx: f32, dy: f32) bool {
+    if (el.inert) return false;
     const local = point.add(shift);
     const inner = if (el.render_object) |ro| childShift(ro, local, shift) else shift;
     if (inner) |s| {

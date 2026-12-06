@@ -88,7 +88,9 @@ fn createTextNode(ctx: *anyopaque, data: []const u8) u32 {
 fn setAttribute(ctx: *anyopaque, node: u32, name: []const u8, value: []const u8) void {
     _ = ctx;
     const el = dom.Element{ .handle = node };
-    el.setAttribute(name, value);
+    // An allocator may return an out-of-range sentinel for an empty slice.
+    // WebIDL still constructs a Uint8Array at the supplied address.
+    el.setAttribute(name, if (value.len == 0) "" else value);
 }
 fn removeAttribute(ctx: *anyopaque, node: u32, name: []const u8) void {
     _ = ctx;
@@ -108,7 +110,7 @@ fn insertBefore(ctx: *anyopaque, parent: u32, child: u32, ref: u32) void {
 fn setTextContent(ctx: *anyopaque, node: u32, textv: []const u8) void {
     _ = ctx;
     const el = dom.Element{ .handle = node };
-    el.set_textContent(textv);
+    el.set_textContent(if (textv.len == 0) "" else textv);
 }
 // The walk over a page a server rendered. Each element handle goes to the
 // caller, which keeps it or releases it.
@@ -578,6 +580,32 @@ export fn dispatchTap(app: usize, x: f32, y: f32) void {
     const a: *phantom.web.WebApp = @ptrFromInt(app);
     a.dispatchTap(fromCss(x), fromCss(y));
 }
+export fn dispatchHover(app: usize, x: f32, y: f32, inside: bool) void {
+    if (app == 0) return;
+    const a: *phantom.web.WebApp = @ptrFromInt(app);
+    a.dispatchHover(if (inside) .{ .x = fromCss(x), .y = fromCss(y) } else null);
+}
+export fn dispatchDrag(app: usize, x: f32, y: f32, phase: u32) bool {
+    if (app == 0) return false;
+    const a: *phantom.web.WebApp = @ptrFromInt(app);
+    return a.dispatchDrag(fromCss(x), fromCss(y), switch (phase) {
+        0 => .down,
+        1 => .move,
+        2 => .up,
+        3 => .cancel,
+        else => return false,
+    });
+}
+export fn hasContextMenu(app: usize, x: f32, y: f32) bool {
+    if (app == 0) return false;
+    const a: *phantom.web.WebApp = @ptrFromInt(app);
+    return a.hasContextMenu(fromCss(x), fromCss(y));
+}
+export fn dispatchContextMenu(app: usize, x: f32, y: f32) void {
+    if (app == 0) return;
+    const a: *phantom.web.WebApp = @ptrFromInt(app);
+    a.dispatchContextMenu(fromCss(x), fromCss(y));
+}
 export fn resize(app: usize, w: u32, h: u32, dpr: f64, root_font: f64) void {
     if (app == 0) return;
     const a: *phantom.web.WebApp = @ptrFromInt(app);
@@ -700,6 +728,31 @@ export fn focusHeld(app: usize) u32 {
     if (app == 0) return 0;
     const a: *phantom.web.WebApp = @ptrFromInt(app);
     return @intFromBool(a.focus.current != null);
+}
+
+export fn accessibilityAction(app: usize, id: u32, action: u32) u32 {
+    if (app == 0) return 0;
+    const a: *phantom.web.WebApp = @ptrFromInt(app);
+    return @intFromBool(a.dispatchAccessibility(id, switch (action) {
+        0 => .focus,
+        1 => .activate,
+        else => return 0,
+    }));
+}
+
+export fn accessibilityValue(app: usize, id: u32, value: f64) u32 {
+    if (app == 0) return 0;
+    const a: *phantom.web.WebApp = @ptrFromInt(app);
+    return @intFromBool(a.dispatchAccessibility(id, .{ .set_value = value }));
+}
+
+export fn accessibilityText(app: usize, id: u32, ptr: usize, len: usize) u32 {
+    if (ptr == 0 and len != 0) return 0;
+    const bytes: []const u8 = if (len == 0) "" else (@as([*]u8, @ptrFromInt(ptr)))[0..len];
+    defer if (len != 0) std.heap.wasm_allocator.free(bytes);
+    if (app == 0) return 0;
+    const a: *phantom.web.WebApp = @ptrFromInt(app);
+    return @intFromBool(a.dispatchAccessibility(id, .{ .set_text = bytes }));
 }
 
 // Reserve `len` bytes for the page to write UTF-8 into and return the address,

@@ -12,6 +12,7 @@ const pointer = @import("../pointer.zig");
 const icon_builtin = @import("../icon/builtin.zig");
 const svg_path = @import("../icon/svg_path.zig");
 const FaultSink = @import("../FaultSink.zig");
+const semantics = @import("../semantics.zig");
 
 /// How many clip and scroll regions can nest. A region past this is not opened
 /// and a fault is reported. A real page nests a few at most, so this catches a
@@ -36,6 +37,7 @@ pub const Scroll = struct {
     /// Called only in the frame that built this value. After that it is only
     /// compared.
     handlers: ?*pointer.PointerHandlers,
+    inert: bool = false,
 };
 
 pub const Node = struct {
@@ -295,7 +297,13 @@ const Builder = struct {
             if (run.italic and !font_ptr.isItalic()) ";font-style:italic" else "",
             if (run.underline) ";text-decoration:underline" else "",
         });
-        try self.add(.{ .kind = .element, .tag = "div", .style = style, .text = try self.arena.dupe(u8, run.text) });
+        try self.add(.{
+            .kind = .element,
+            .tag = "div",
+            .style = style,
+            .text = try self.arena.dupe(u8, run.text),
+            .attrs = if (run.accessibility_hidden) &.{.{ .name = "aria-hidden", .value = "true" }} else &.{},
+        });
         for (self.fonts.items) |seen| {
             if (seen.id == font_ptr.id) return;
         }
@@ -308,13 +316,23 @@ const Builder = struct {
         attrs[0] = .{ .name = "data-phantom-scroll", .value = try self.arena.print("{d}", .{self.regions}) };
         // The outer div is the scrolling window. The inner div is the full
         // content area that scrolls inside it.
+        const overflow_x = if (sr.content.width > sr.viewport.width) "scroll" else "hidden";
+        const overflow_y = if (sr.content.height > sr.viewport.height) "scroll" else "hidden";
+        const scrollbar = if (sr.scrollbar) |colors| blk: {
+            var thumb_alpha: [16]u8 = undefined;
+            var track_alpha: [16]u8 = undefined;
+            break :blk try self.arena.print(";scrollbar-width:thin;scrollbar-color:rgba({d},{d},{d},{s}) rgba({d},{d},{d},{s})", .{
+                dom.ch(colors.thumb.r), dom.ch(colors.thumb.g), dom.ch(colors.thumb.b), dom.alpha(&thumb_alpha, colors.thumb.a),
+                dom.ch(colors.track.r), dom.ch(colors.track.g), dom.ch(colors.track.b), dom.alpha(&track_alpha, colors.track.a),
+            });
+        } else "";
         const outer: Node = .{
             .kind = .element,
             .tag = "div",
-            .style = try self.arena.print("position:absolute;left:{f};top:{f};width:{f};height:{f};overflow:scroll", .{ dom.rem(sr.viewport.x - o.x), dom.rem(sr.viewport.y - o.y), dom.rem(sr.viewport.width), dom.rem(sr.viewport.height) }),
+            .style = try self.arena.print("position:absolute;left:{f};top:{f};width:{f};height:{f};overflow-x:{s};overflow-y:{s}{s}{s}{s}", .{ dom.rem(sr.viewport.x - o.x), dom.rem(sr.viewport.y - o.y), dom.rem(sr.viewport.width), dom.rem(sr.viewport.height), overflow_x, overflow_y, scrollbar, if (sr.inert) ";pointer-events:none" else "", if (sr.host_scroll_anchor) "" else ";overflow-anchor:none" }),
             .attrs = attrs,
             .key = sr.handlers,
-            .scroll = .{ .offset = sr.offset, .moved = sr.moved, .handlers = sr.handlers },
+            .scroll = .{ .offset = sr.offset, .moved = sr.moved, .handlers = if (sr.inert) null else sr.handlers, .inert = sr.inert },
         };
         const inner: Node = .{
             .kind = .element,
@@ -333,11 +351,245 @@ const Builder = struct {
         const node: Node = .{
             .kind = .element,
             .tag = "div",
-            .style = try self.arena.print("position:absolute;left:{f};top:{f};width:{f};height:{f};border-radius:{f};overflow:hidden", .{ dom.rem(cr.rect.x - o.x), dom.rem(cr.rect.y - o.y), dom.rem(cr.rect.width), dom.rem(cr.rect.height), dom.rem(cr.radius) }),
+            .style = try self.arena.print("position:absolute;left:{f};top:{f};width:{f};height:{f};border-radius:{f};overflow:hidden{s}", .{ dom.rem(cr.rect.x - o.x), dom.rem(cr.rect.y - o.y), dom.rem(cr.rect.width), dom.rem(cr.rect.height), dom.rem(cr.radius), if (cr.pointer_transparent) ";pointer-events:none" else "" }),
         };
         _ = self.open(.{ .node = node, .origin = .{ .x = cr.rect.x, .y = cr.rect.y } }, "clip region nesting exceeded max_region_depth, region skipped");
     }
 };
+
+fn isSliderStep(delta: f64, step: f64) bool {
+    const count = delta / step;
+    return std.math.isFinite(count) and @abs(@round(count) - count) <= count * std.math.floatEps(f64) * 4;
+}
+
+fn semanticNodes(arena: std.mem.Allocator, nodes: []const semantics.Node, index: *usize, parent: ?semantics.Id, depth: usize) error{OutOfMemory}![]const Node {
+    var children: std.ArrayList(Node) = .empty;
+    while (index.* < nodes.len and nodes[index.*].parent == parent) {
+        const node = nodes[index.*];
+        index.* += 1;
+        const properties = node.properties;
+        var attrs: std.ArrayList(Attr) = .empty;
+        const id = try arena.print("{d}", .{node.id});
+        try attrs.append(arena, .{ .name = "data-phantom-semantic-id", .value = id });
+        try attrs.append(arena, .{ .name = "data-phantom-focused", .value = if (node.focused) "true" else "false" });
+        if (node.focusable) try attrs.append(arena, .{ .name = "tabindex", .value = "-1" });
+        if (properties.name.len != 0) {
+            try attrs.append(arena, .{ .name = "aria-label", .value = try arena.dupe(u8, properties.name) });
+        }
+        if (properties.disabled) try attrs.append(arena, .{ .name = "disabled", .value = "" });
+        if (properties.has_listbox) try attrs.append(arena, .{ .name = "aria-haspopup", .value = "listbox" });
+        if (properties.has_dialog) try attrs.append(arena, .{ .name = "aria-haspopup", .value = "dialog" });
+        if (properties.current_date) try attrs.append(arena, .{ .name = "aria-current", .value = "date" });
+        if (properties.has_menu) try attrs.append(arena, .{ .name = "aria-haspopup", .value = "menu" });
+        if (properties.expanded) |expanded| {
+            try attrs.append(arena, .{ .name = "aria-expanded", .value = if (expanded) "true" else "false" });
+        }
+        if (properties.disclosure_id) |disclosure_id| {
+            const panel_id = try arena.print("phantom-disclosure-{d}", .{disclosure_id});
+            if (properties.expanded == null) {
+                try attrs.append(arena, .{ .name = "id", .value = panel_id });
+            } else if (properties.expanded.?) {
+                try attrs.append(arena, .{ .name = "aria-controls", .value = panel_id });
+            }
+        }
+        if (properties.current_page) try attrs.append(arena, .{ .name = "aria-current", .value = "page" });
+        if (properties.required) try attrs.append(arena, .{ .name = "aria-required", .value = "true" });
+        if (properties.error_message.len != 0) try attrs.append(arena, .{ .name = "aria-invalid", .value = "true" });
+        const detail = if (properties.error_message.len > 0) properties.error_message else if (properties.has_listbox) properties.value else properties.description;
+        if (detail.len > 0) {
+            const detail_id = try arena.print("phantom-detail-{s}", .{id});
+            try attrs.append(arena, .{ .name = "aria-describedby", .value = detail_id });
+            try children.append(arena, .{
+                .kind = .element,
+                .tag = "span",
+                .attrs = try arena.dupe(Attr, &.{ .{ .name = "id", .value = detail_id }, .{ .name = "hidden", .value = "" } }),
+                .text = try arena.dupe(u8, detail),
+            });
+        }
+        if (properties.role == .text_field) {
+            try children.append(arena, .{
+                .kind = .element,
+                .tag = "span",
+                .attrs = &.{
+                    .{ .name = "aria-live", .value = "polite" },
+                    .{ .name = "aria-atomic", .value = "true" },
+                },
+                .text = if (node.focused) try arena.dupe(u8, properties.error_message) else "",
+            });
+        }
+        var tag: []const u8 = "div";
+        var text_value: []const u8 = "";
+        switch (properties.role) {
+            .radio_group => try attrs.append(arena, .{ .name = "role", .value = "radiogroup" }),
+            .tab_list => try attrs.append(arena, .{ .name = "role", .value = "tablist" }),
+            .tab, .tab_panel => {
+                const tab = properties.tab.?;
+                const tab_id = try arena.print("phantom-tab-{d}-{d}", .{ tab.group, tab.index });
+                const panel_id = try arena.print("phantom-panel-{d}-{d}", .{ tab.group, tab.index });
+                if (properties.role == .tab) {
+                    tag = "button";
+                    try attrs.appendSlice(arena, &.{
+                        .{ .name = "type", .value = "button" },
+                        .{ .name = "role", .value = "tab" },
+                        .{ .name = "id", .value = tab_id },
+                        .{ .name = "aria-selected", .value = if (tab.selected) "true" else "false" },
+                    });
+                    if (tab.selected) try attrs.append(arena, .{ .name = "aria-controls", .value = panel_id });
+                } else try attrs.appendSlice(arena, &.{
+                    .{ .name = "role", .value = "tabpanel" },
+                    .{ .name = "id", .value = panel_id },
+                    .{ .name = "aria-labelledby", .value = tab_id },
+                });
+            },
+            .group => try attrs.append(arena, .{ .name = "role", .value = "group" }),
+            .navigation, .main, .form => try attrs.append(arena, .{ .name = "role", .value = @tagName(properties.role) }),
+            .heading => try attrs.appendSlice(arena, &.{
+                .{ .name = "role", .value = "heading" },
+                .{ .name = "aria-level", .value = try arena.print("{d}", .{@backingInt(properties.heading_level)}) },
+            }),
+            .table => {
+                const table = properties.table.?;
+                try attrs.appendSlice(arena, &.{
+                    .{ .name = "role", .value = "grid" },
+                    .{ .name = "aria-rowcount", .value = try arena.print("{d}", .{table.rows + 1}) },
+                    .{ .name = "aria-colcount", .value = try arena.print("{d}", .{table.columns}) },
+                });
+                if (table.selected_at != null) try attrs.append(arena, .{ .name = "aria-multiselectable", .value = "true" });
+            },
+            .table_row => {
+                try attrs.appendSlice(arena, &.{
+                    .{ .name = "role", .value = "row" },
+                    .{ .name = "aria-rowindex", .value = try arena.print("{d}", .{if (properties.row_index) |row| row + 2 else 1}) },
+                });
+                if (properties.selected) |selected| try attrs.append(arena, .{ .name = "aria-selected", .value = if (selected) "true" else "false" });
+            },
+            .column_header => {
+                const header = properties.header.?;
+                if (properties.activate != null) {
+                    tag = "button";
+                    try attrs.append(arena, .{ .name = "type", .value = "button" });
+                }
+                try attrs.appendSlice(arena, &.{
+                    .{ .name = "role", .value = "columnheader" },
+                    .{ .name = "aria-colindex", .value = try arena.print("{d}", .{header.index + 1}) },
+                });
+                if (header.sort) |sort| try attrs.append(arena, .{ .name = "aria-sort", .value = @tagName(sort) });
+            },
+            .table_cell => {
+                try attrs.appendSlice(arena, &.{
+                    .{ .name = "role", .value = "gridcell" },
+                    .{ .name = "aria-colindex", .value = try arena.print("{d}", .{properties.column_index.? + 1}) },
+                });
+                if (properties.selected) |selected| try attrs.append(arena, .{ .name = "aria-selected", .value = if (selected) "true" else "false" });
+            },
+            .dialog => try attrs.appendSlice(arena, &.{
+                .{ .name = "role", .value = "dialog" },
+                .{ .name = "aria-modal", .value = "true" },
+            }),
+            .menu => try attrs.append(arena, .{ .name = "role", .value = "menu" }),
+            .tree => try attrs.append(arena, .{ .name = "role", .value = "tree" }),
+            .tree_item => {
+                try attrs.appendSlice(arena, &.{
+                    .{ .name = "role", .value = "treeitem" },
+                    .{ .name = "aria-level", .value = try arena.print("{d}", .{properties.tree_level orelse 1}) },
+                });
+                if (properties.selected) |selected| try attrs.append(arena, .{ .name = "aria-selected", .value = if (selected) "true" else "false" });
+            },
+            .listbox => {
+                try attrs.append(arena, .{ .name = "role", .value = "listbox" });
+                if (properties.multiselectable) try attrs.append(arena, .{ .name = "aria-multiselectable", .value = "true" });
+            },
+            .option => {
+                tag = "button";
+                try attrs.appendSlice(arena, &.{
+                    .{ .name = "type", .value = "button" },
+                    .{ .name = "role", .value = "option" },
+                    .{ .name = "aria-selected", .value = if (properties.selected == true) "true" else "false" },
+                });
+            },
+            .link => try attrs.append(arena, .{ .name = "role", .value = "link" }),
+            .button, .switch_control, .menu_item, .radio_button => {
+                tag = "button";
+                try attrs.append(arena, .{ .name = "type", .value = "button" });
+                if (properties.role == .menu_item) try attrs.append(arena, .{ .name = "role", .value = "menuitem" });
+                if (properties.role == .switch_control or properties.role == .radio_button) try attrs.appendSlice(arena, &.{
+                    .{ .name = "role", .value = if (properties.role == .radio_button) "radio" else "switch" },
+                    .{ .name = "aria-checked", .value = if (properties.checked) "true" else "false" },
+                });
+            },
+            .separator => {
+                const range = properties.range.?;
+                try attrs.appendSlice(arena, &.{
+                    .{ .name = "role", .value = "separator" },
+                    .{ .name = "aria-orientation", .value = "vertical" },
+                    .{ .name = "aria-valuemin", .value = try arena.print("{d}", .{range.minimum}) },
+                    .{ .name = "aria-valuemax", .value = try arena.print("{d}", .{range.maximum}) },
+                    .{ .name = "aria-valuenow", .value = try arena.print("{d}", .{range.current}) },
+                });
+            },
+            .slider => {
+                tag = "input";
+                const range = properties.range.?;
+                const value = try arena.print("{d}", .{range.current});
+                const step = if (range.step > 0 and
+                    isSliderStep(range.maximum - range.minimum, range.step) and
+                    isSliderStep(range.current - range.minimum, range.step))
+                    try arena.print("{d}", .{range.step})
+                else
+                    "any";
+                try attrs.appendSlice(arena, &.{
+                    .{ .name = "type", .value = "range" },
+                    .{ .name = "min", .value = try arena.print("{d}", .{range.minimum}) },
+                    .{ .name = "max", .value = try arena.print("{d}", .{range.maximum}) },
+                    .{ .name = "step", .value = step },
+                    .{ .name = "value", .value = value },
+                    .{ .name = "data-phantom-range", .value = value },
+                });
+                if (range.text.len != 0) {
+                    try attrs.append(arena, .{ .name = "aria-valuetext", .value = try arena.dupe(u8, range.text) });
+                }
+            },
+            .text_field => {
+                const value = if (properties.protected) "" else try arena.dupe(u8, properties.value);
+                try attrs.append(arena, .{ .name = "data-phantom-value", .value = value });
+                if (properties.multiline and !properties.protected) {
+                    tag = "textarea";
+                    text_value = value;
+                } else {
+                    tag = "input";
+                    try attrs.appendSlice(arena, &.{
+                        .{ .name = "type", .value = if (properties.protected) "password" else "text" },
+                        .{ .name = "value", .value = value },
+                    });
+                }
+            },
+        }
+        const first_child = index.*;
+        // Deep custom hierarchies still expose their descendants. Flatten the
+        // tail before reaching the DOM walker's recursion limit.
+        const descendants = try semanticNodes(arena, nodes, index, node.id, depth + 1);
+        const nested = depth < max_region_depth and std.mem.eql(u8, tag, "div");
+        if (properties.activate != null and !properties.disabled) {
+            try attrs.append(arena, .{ .name = "data-phantom-activate", .value = "" });
+        }
+        try children.append(arena, .{
+            .kind = .element,
+            .tag = tag,
+            .style = if (first_child == index.* or !nested)
+                try arena.print("position:absolute;left:{f};top:{f};width:{f};height:{f}", .{
+                    dom.rem(node.bounds.x), dom.rem(node.bounds.y), dom.rem(node.bounds.width), dom.rem(node.bounds.height),
+                })
+            else
+                "",
+            .key = @ptrFromInt(node.id),
+            .attrs = attrs.items,
+            .text = text_value,
+            .children = if (nested) descendants else &.{},
+        });
+        if (!nested) try children.appendSlice(arena, descendants);
+    }
+    return children.items;
+}
 
 /// Build the tree for one frame. Every string and slice in the tree is in
 /// `arena`, so the tree does not borrow from `list`. `sink` gets a fault for
@@ -364,6 +616,36 @@ pub fn build(arena: std.mem.Allocator, list: display_list.DisplayList, viewport:
     // A region with no pop still keeps its content.
     while (b.depth > 0) try b.close();
 
+    if (list.semantics.len != 0) {
+        var index: usize = 0;
+        const overlay: Node = .{
+            .kind = .element,
+            .tag = "div",
+            .style = "position:absolute;inset:0;overflow:hidden;opacity:0;pointer-events:none",
+            .attrs = &.{.{ .name = "data-phantom-accessibility", .value = "" }},
+            .children = try semanticNodes(arena, list.semantics, &index, null, 0),
+        };
+        b.count += countNodes(overlay) - 1;
+        try b.add(overlay);
+    }
+    // Keep the live region mounted before the first update. Replacing the
+    // child also lets identical messages be announced on separate actions.
+    if (list.announcement) |announcement| {
+        const status: Node = .{
+            .kind = .element,
+            .tag = "div",
+            .style = "position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)",
+            .attrs = &.{ .{ .name = "role", .value = "status" }, .{ .name = "aria-atomic", .value = "true" } },
+            .children = if (announcement.sequence == 0) &.{} else try arena.dupe(Node, &.{.{
+                .kind = .element,
+                .tag = "span",
+                .key = @ptrFromInt(announcement.sequence),
+                .text = try arena.dupe(u8, announcement.message),
+            }}),
+        };
+        b.count += status.children.len;
+        try b.add(status);
+    }
     var root = b.stack[0].node;
     root.children = b.stack[0].children.items;
     return .{ .root = root, .rules = b.rules.items, .count = b.count, .fonts = b.fonts.items, .background = bg };
@@ -444,6 +726,7 @@ test "vdom: a scroll region is an outer node with its key and one inner node hol
         .viewport = .{ .x = 10, .y = 20, .width = 100, .height = 50 },
         .offset = .{ .x = 0, .y = 7 },
         .content = .{ .width = 100, .height = 300 },
+        .scrollbar = .{ .thumb = geometry.Color.rgb(1, 0, 0), .track = geometry.Color.rgb(0, 0, 0) },
         .handlers = &handlers,
         .moved = 3,
     } });
@@ -454,7 +737,7 @@ test "vdom: a scroll region is an outer node with its key and one inner node hol
 
     try std.testing.expectEqual(@as(usize, 2), tree.root.children.len);
     const outer = tree.root.children[0];
-    try std.testing.expectEqualStrings("position:absolute;left:0.625rem;top:1.25rem;width:6.25rem;height:3.125rem;overflow:scroll", outer.style);
+    try std.testing.expectEqualStrings("position:absolute;left:0.625rem;top:1.25rem;width:6.25rem;height:3.125rem;overflow-x:hidden;overflow-y:scroll;scrollbar-width:thin;scrollbar-color:rgba(255,0,0,1) rgba(0,0,0,1)", outer.style);
     try std.testing.expectEqual(@as(?*const anyopaque, &handlers), outer.key);
     try std.testing.expectEqual(@as(u32, 3), outer.scroll.?.moved);
     try std.testing.expectEqual(@as(f32, 7), outer.scroll.?.offset.y);

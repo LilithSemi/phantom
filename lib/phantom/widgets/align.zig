@@ -153,24 +153,18 @@ pub fn Center(opts: struct { child: Widget }) Align {
 const RenderSizedBox = struct {
     base: RenderObject,
     child: ?*RenderObject = null,
-    /// Logical extents from the widget config. layoutFn multiplies them by the
-    /// constraint scale so the box keeps its apparent size on a HiDPI display.
-    /// A null axis is not zero: it means the incoming constraint stands.
-    width: ?f32,
-    height: ?f32,
+    bounds: layout.BoxConstraints,
 
     fn layoutFn(base: *RenderObject, c: layout.BoxConstraints) geom.PhysicalSize {
         const self: *RenderSizedBox = @fieldParentPtr("base", base);
-        const physical_width = if (self.width) |v| v * c.scale else null;
-        const physical_height = if (self.height) |v| v * c.scale else null;
         const child_c = (layout.BoxConstraints{
-            .min_width = physical_width orelse c.min_width,
-            .max_width = physical_width orelse c.max_width,
-            .min_height = physical_height orelse c.min_height,
-            .max_height = physical_height orelse c.max_height,
+            .min_width = self.bounds.min_width * c.scale,
+            .max_width = self.bounds.max_width * c.scale,
+            .min_height = self.bounds.min_height * c.scale,
+            .max_height = self.bounds.max_height * c.scale,
             .scale = c.scale,
         }).enforce(c);
-        if (self.child) |ch| return c.constrain(ch.layout(child_c));
+        if (self.child) |ch| return child_c.constrain(ch.layout(child_c));
         return child_c.constrain(geom.PhysicalSize.zero);
     }
 
@@ -191,16 +185,35 @@ const RenderSizedBox = struct {
 };
 
 pub const SizedBox = struct {
-    /// Logical width. Null leaves the axis to the incoming constraint.
+    /// Exact logical width, taking precedence over min_width and max_width.
     width: ?f32 = null,
-    /// Logical height. Null leaves the axis to the incoming constraint.
+    /// Exact logical height, taking precedence over min_height and max_height.
     height: ?f32 = null,
+    /// Logical bounds. The parent can narrow this range. If a minimum exceeds
+    /// its maximum, the maximum wins.
+    min_width: f32 = 0,
+    max_width: f32 = std.math.inf(f32),
+    min_height: f32 = 0,
+    max_height: f32 = std.math.inf(f32),
     child: Widget,
 
     const vtable = Widget.VTable{ .mount = mount, .update = update };
 
     pub fn widget(self: *const SizedBox) Widget {
         return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    fn bounds(self: *const SizedBox) layout.BoxConstraints {
+        const width = if (self.width) |v| if (std.math.isFinite(v)) @max(0, v) else null else null;
+        const height = if (self.height) |v| if (std.math.isFinite(v)) @max(0, v) else null else null;
+        const max_width = width orelse @max(0, self.max_width);
+        const max_height = height orelse @max(0, self.max_height);
+        return .{
+            .min_width = width orelse @min(max_width, if (std.math.isFinite(self.min_width)) @max(0, self.min_width) else 0),
+            .max_width = max_width,
+            .min_height = height orelse @min(max_height, if (std.math.isFinite(self.min_height)) @max(0, self.min_height) else 0),
+            .max_height = max_height,
+        };
     }
 
     fn mount(ptr: *const anyopaque, bctx: *BuildContext, parent: ?*Element) anyerror!*Element {
@@ -214,8 +227,7 @@ pub const SizedBox = struct {
                 .destroyFn = RenderSizedBox.destroyFn,
                 .adoptChildFn = RenderSizedBox.adopt,
             },
-            .width = self.width,
-            .height = self.height,
+            .bounds = self.bounds(),
         };
         const el = gpa.create(Element) catch |e| {
             gpa.destroy(ro);
@@ -238,8 +250,7 @@ pub const SizedBox = struct {
     fn update(ptr: *const anyopaque, el: *Element, bctx: *BuildContext) anyerror!void {
         const self: *const SizedBox = @ptrCast(@alignCast(ptr));
         const ro: *RenderSizedBox = @fieldParentPtr("base", el.render_object.?);
-        ro.width = self.width;
-        ro.height = self.height;
+        ro.bounds = self.bounds();
         el.child = try el.updateChild(el.child, self.child, bctx);
         ro.base.adoptChild(if (el.child) |c| c.renderObject() else null);
     }
@@ -267,6 +278,32 @@ test "SizedBox takes the given logical size out of loose constraints" {
     const rect = canvas.list.primitives.items[0].rrect.rect;
     try std.testing.expectEqual(@as(f32, 100), rect.width);
     try std.testing.expectEqual(@as(f32, 40), rect.height);
+}
+
+test "SizedBox bounds scale with DPI and give way to a smaller parent" {
+    const gpa = std.testing.allocator;
+    var sink = phantom.FaultSink{};
+    var owner = phantom.BuildOwner{ .gpa = gpa, .sink = &sink };
+    defer owner.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var bctx = BuildContext{ .arena = arena.allocator(), .owner = &owner };
+    var leaf = phantom.ColoredBox{ .color = geom.Color.rgb(1, 0, 0) };
+    var child = SizedBox{ .width = 40, .height = 120, .child = leaf.widget() };
+    var box = SizedBox{ .min_width = 70, .max_height = 60, .child = child.widget() };
+    const element = try box.widget().mount(&bctx, null);
+    defer element.deinit(gpa);
+    const render = element.renderObject().?;
+    try std.testing.expectEqual(geom.PhysicalSize{ .width = 140, .height = 120 }, render.layout(.{
+        .max_width = 500,
+        .max_height = 500,
+        .scale = 2,
+    }));
+    try std.testing.expectEqual(geom.PhysicalSize{ .width = 100, .height = 90 }, render.layout(.{
+        .max_width = 100,
+        .max_height = 90,
+        .scale = 2,
+    }));
 }
 
 test "a tight parent overrides the size SizedBox asks for" {

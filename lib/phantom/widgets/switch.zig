@@ -6,8 +6,11 @@ const layout = phantom.layout;
 
 const RenderSwitch = struct {
     base: phantom.RenderObject,
+    owner: *phantom.BuildOwner,
+    progress: phantom.Animation(f32),
     handlers: phantom.PointerHandlers = .{ .ctx = undefined },
     focus_handlers: phantom.FocusHandlers = .{ .ctx = undefined },
+    label: phantom.focus.OwnedId = .{},
     value: bool,
     enabled: bool,
     focused: bool = false,
@@ -17,31 +20,50 @@ const RenderSwitch = struct {
     active: geom.Color,
     inactive: geom.Color,
     knob: geom.Color,
+    active_knob: geom.Color = undefined,
     disabled: geom.Color,
+    focus_color: geom.Color = undefined,
+    focus_width: f32 = 0,
     on_changed: ?*const fn (*anyopaque, bool) void,
     user_ctx: *anyopaque,
 
     fn layoutFn(base: *phantom.RenderObject, c: layout.BoxConstraints) geom.PhysicalSize {
-        const self: *RenderSwitch = @fieldParentPtr("base", base);
+        const self: *RenderSwitch = @alignCast(@fieldParentPtr("base", base));
         self.scale = c.scale;
         return c.constrain(.{ .width = self.width * c.scale, .height = self.height * c.scale });
     }
     fn paintFn(base: *phantom.RenderObject, cv: *phantom.Canvas, origin: geom.PhysicalOffset) anyerror!void {
-        const self: *RenderSwitch = @fieldParentPtr("base", base);
+        const self: *RenderSwitch = @alignCast(@fieldParentPtr("base", base));
         const track = geom.PhysicalRect.fromOriginSize(origin, base.size);
-        const color = if (!self.enabled) self.disabled else if (self.value) self.active else self.inactive;
+        const t = self.progress.value;
+        const color = if (!self.enabled) self.disabled else geom.Color.mix(self.inactive, self.active, t);
         try cv.fillRRect(track, track.height / 2, color);
-        if (self.focused) try cv.strokeRRect(track, track.height / 2, self.scale, self.active);
+        if (self.enabled and self.focused and self.focus_width > 0) {
+            try cv.strokeRRect(track, track.height / 2, self.focus_width * self.scale, self.focus_color);
+        }
         const inset = 3 * self.scale;
         const diameter = @max(0, track.height - inset * 2);
-        const x = if (self.value) track.x + track.width - inset - diameter else track.x + inset;
-        try cv.fillRRect(.{ .x = x, .y = track.y + inset, .width = diameter, .height = diameter }, diameter / 2, self.knob);
+        const x = track.x + inset + @max(0, track.width - inset * 2 - diameter) * t;
+        const knob = if (!self.enabled) geom.Color.mix(self.knob, self.disabled, 0.65) else geom.Color.mix(self.knob, self.active_knob, t);
+        try cv.fillRRect(.{ .x = x, .y = track.y + inset, .width = diameter, .height = diameter }, diameter / 2, knob);
     }
+    fn animationChanged(ctx: *anyopaque) void {
+        const self: *RenderSwitch = @ptrCast(@alignCast(ctx));
+        self.owner.repaint = true;
+    }
+
     fn destroyFn(base: *phantom.RenderObject, gpa: std.mem.Allocator) void {
-        gpa.destroy(@as(*RenderSwitch, @fieldParentPtr("base", base)));
+        const self: *RenderSwitch = @alignCast(@fieldParentPtr("base", base));
+        self.progress.deinit();
+        self.label.deinit(gpa);
+        gpa.destroy(self);
     }
     fn activate(self: *RenderSwitch) void {
         if (self.enabled) if (self.on_changed) |callback| callback(self.user_ctx, !self.value);
+    }
+    fn activateAccessible(ctx: *anyopaque) void {
+        const self: *RenderSwitch = @ptrCast(@alignCast(ctx));
+        self.activate();
     }
     fn up(ctx: *anyopaque, event: phantom.PointerEvent) void {
         const self: *RenderSwitch = @ptrCast(@alignCast(ctx));
@@ -68,6 +90,14 @@ const RenderSwitch = struct {
         self.base.pointer = if (self.enabled) &self.handlers else null;
         self.focus_handlers = .{ .ctx = self, .on_key = key, .on_focus_change = focus, .available = available, .node = &self.base };
         self.base.focus = &self.focus_handlers;
+        self.base.semantics = .{
+            .role = .switch_control,
+            .name = self.label.text orelse "",
+            .checked = self.value,
+            .disabled = !self.enabled,
+            .activate = if (self.on_changed != null) activateAccessible else null,
+            .context = self,
+        };
     }
 };
 
@@ -76,7 +106,7 @@ pub const Switch = struct {
     enabled: bool = true,
     width: f32 = 44,
     height: f32 = 24,
-    /// Accessible name reserved for host semantics trees.
+    /// Accessible name spoken by assistive technology.
     label: ?[]const u8 = null,
     on_changed: ?*const fn (*anyopaque, bool) void = null,
     ctx: *anyopaque = undefined,
@@ -86,34 +116,43 @@ pub const Switch = struct {
         return .{ .ptr = self, .vtable = &vtable };
     }
 
-    fn configure(self: *const Switch, b: *phantom.BuildContext, anchor: ?*phantom.Element, ro: *RenderSwitch) void {
-        _ = self.label;
+    fn configure(self: *const Switch, b: *phantom.BuildContext, anchor: ?*phantom.Element, ro: *RenderSwitch) !void {
+        try ro.label.set(b.owner.gpa, self.label);
         const theme = phantom.inheritedOf(anchor, phantom.ThemeData) orelse phantom.theme.defaultTheme(b.owner);
+        const target: f32 = if (self.value) 1 else 0;
+        const duration = if (self.enabled and ro.enabled) theme.motion.duration(theme.motion.control_duration) else 0;
+        ro.progress.animateTo(b.owner.gpa, target, duration, .ease_out_cubic) catch ro.progress.jumpTo(target);
         ro.value = self.value;
         ro.enabled = self.enabled;
         ro.width = self.width;
         ro.height = self.height;
         ro.on_changed = self.on_changed;
         ro.user_ctx = self.ctx;
-        ro.active = theme.accent;
-        ro.inactive = theme.colors.fg_dim;
+        ro.active = theme.color(.primary_action);
+        ro.inactive = theme.color(.border);
         ro.knob = theme.colors.fg;
-        ro.disabled = geom.Color.mix(theme.colors.fg_dim, theme.colors.bg, 0.6);
+        ro.active_knob = theme.color(.on_primary_action);
+        ro.disabled = theme.color(.disabled);
+        ro.focus_color = theme.color(.focus);
+        ro.focus_width = theme.controls.focus_width;
         ro.install();
     }
     fn mount(ptr: *const anyopaque, b: *phantom.BuildContext, parent: ?*phantom.Element) anyerror!*phantom.Element {
         const self: *const Switch = @ptrCast(@alignCast(ptr));
         const ro = try b.owner.gpa.create(RenderSwitch);
         errdefer b.owner.gpa.destroy(ro);
-        ro.* = .{ .base = .{ .layoutFn = RenderSwitch.layoutFn, .paintFn = RenderSwitch.paintFn, .destroyFn = RenderSwitch.destroyFn }, .value = self.value, .enabled = self.enabled, .width = self.width, .height = self.height, .active = undefined, .inactive = undefined, .knob = undefined, .disabled = undefined, .on_changed = self.on_changed, .user_ctx = self.ctx };
-        self.configure(b, parent, ro);
+        ro.* = .{ .owner = b.owner, .progress = undefined, .base = .{ .layoutFn = RenderSwitch.layoutFn, .paintFn = RenderSwitch.paintFn, .destroyFn = RenderSwitch.destroyFn }, .value = self.value, .enabled = self.enabled, .width = self.width, .height = self.height, .active = undefined, .inactive = undefined, .knob = undefined, .disabled = undefined, .on_changed = self.on_changed, .user_ctx = self.ctx };
+        ro.progress.init(&b.owner.scheduler, if (self.value) 1 else 0, ro, RenderSwitch.animationChanged);
+        errdefer ro.progress.deinit();
+        errdefer ro.label.deinit(b.owner.gpa);
+        try self.configure(b, parent, ro);
         const el = try b.owner.gpa.create(phantom.Element);
         el.* = .{ .owner = b.owner, .parent = parent, .vtable = &vtable, .type_name = @typeName(Switch), .render_object = &ro.base, .depth = phantom.widget.depthOf(parent) };
         return el;
     }
     fn update(ptr: *const anyopaque, el: *phantom.Element, b: *phantom.BuildContext) anyerror!void {
         const self: *const Switch = @ptrCast(@alignCast(ptr));
-        self.configure(b, el.parent, @fieldParentPtr("base", el.render_object.?));
+        try self.configure(b, el.parent, @alignCast(@fieldParentPtr("base", el.render_object.?)));
     }
 };
 
@@ -135,15 +174,59 @@ test "Switch toggles by pointer and disabled switches do not install a pointer h
     dispatcher.up(harness.root, .{ .x = 10, .y = 10 });
     try std.testing.expectEqual(@as(?bool, true), changed.value);
     try std.testing.expect(harness.root.renderObject().?.pointer != null);
+    const theme = phantom.theme.defaultTheme(harness.owner);
+    const focus = harness.root.renderObject().?.focus.?;
+    focus.on_focus_change.?(focus.ctx, true);
+    try harness.pump();
+    const outline = harness.canvas.list.primitives.items[1].rrect;
+    try std.testing.expectEqual(theme.color(.focus), outline.color);
+    try std.testing.expectEqual(theme.controls.focus_width, outline.stroke_width);
 
     var disabled = Switch{ .value = false, .enabled = false, .on_changed = Changed.call, .ctx = &changed };
     var disabled_harness = try phantom.testing.mount(std.testing.allocator, disabled.widget());
     defer disabled_harness.deinit();
     disabled_harness.viewport = .{ .width = 44, .height = 24 };
     try disabled_harness.pump();
+    try std.testing.expectEqual(theme.color(.disabled), disabled_harness.canvas.list.primitives.items[0].rrect.color);
     changed.value = null;
     dispatcher.down(disabled_harness.root, .{ .x = 10, .y = 10 });
     dispatcher.up(disabled_harness.root, .{ .x = 10, .y = 10 });
     try std.testing.expectEqual(@as(?bool, null), changed.value);
     try std.testing.expect(disabled_harness.root.renderObject().?.pointer == null);
+}
+
+test "Switch updates checked state immediately and snaps an active transition when motion is reduced" {
+    const gpa = std.testing.allocator;
+    var control: Switch = .{ .value = false };
+    var h = try phantom.testing.mount(gpa, control.widget());
+    defer h.deinit();
+    h.viewport = .{ .width = 44, .height = 24 };
+    try h.pump();
+    var build_context = phantom.BuildContext{ .arena = h.arena.allocator(), .owner = h.owner };
+    const knob = struct {
+        fn x(harness: *const phantom.testing.Harness) f32 {
+            const items = harness.canvas.list.primitives.items;
+            return items[items.len - 1].rrect.rect.x;
+        }
+    }.x;
+    const start = knob(&h);
+
+    control.value = true;
+    try control.widget().update(h.root, &build_context);
+    try h.pump();
+    try std.testing.expect(h.root.renderObject().?.semantics.?.checked);
+    try std.testing.expectEqual(start, knob(&h));
+
+    h.owner.scheduler.tick(0);
+    h.owner.scheduler.tick(@divExact(h.owner.default_theme.?.motion.control_duration, 2));
+    try h.pump();
+    const in_flight = knob(&h);
+    try std.testing.expect(in_flight > start);
+
+    h.owner.default_theme.?.motion.reduce_motion = true;
+    try control.widget().update(h.root, &build_context);
+    try h.pump();
+    try std.testing.expect(knob(&h) > in_flight);
+    const render: *RenderSwitch = @alignCast(@fieldParentPtr("base", h.root.renderObject().?));
+    try std.testing.expect(!render.progress.isRunning());
 }

@@ -218,7 +218,7 @@ const PageWriter = struct {
         }
         if (n.style.len > 0) try self.css.print(gpa, ".p{d}{{{s}}}", .{ id, n.style });
 
-        if (std.mem.eql(u8, n.tag, "img")) return self.html.append(gpa, '>');
+        if (std.mem.eql(u8, n.tag, "img") or std.mem.eql(u8, n.tag, "input")) return self.html.append(gpa, '>');
         if (n.kind == .element_svg and n.children.len == 0 and n.text.len == 0) {
             return self.html.appendSlice(gpa, "/>");
         }
@@ -683,7 +683,7 @@ test "renderPage: an icon inside a scroll region is placed relative to the regio
     try std.testing.expect(std.mem.indexOf(u8, html, "left:1.25rem;top:2.5rem") != null);
 }
 
-test "renderPage: push_scroll emits overflow:scroll containers and adjusts child coords" {
+test "renderPage: push_scroll emits axis-specific overflow and adjusts child coords" {
     var list = dl.DisplayList{};
     defer list.deinit(std.testing.allocator);
 
@@ -706,8 +706,7 @@ test "renderPage: push_scroll emits overflow:scroll containers and adjusts child
     defer std.testing.allocator.free(html);
 
     // Outer scroll container at viewport position
-    try std.testing.expect(std.mem.indexOf(u8, html, "overflow:scroll") != null);
-    try std.testing.expect(std.mem.indexOf(u8, html, "left:0.625rem;top:1.25rem;width:6.25rem;height:3.125rem;overflow:scroll") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "left:0.625rem;top:1.25rem;width:6.25rem;height:3.125rem;overflow-x:hidden;overflow-y:scroll") != null);
     // Inner content div with content size
     try std.testing.expect(std.mem.indexOf(u8, html, "position:relative;width:6.25rem;height:18.75rem") != null);
     // Child rrect with adjusted coords: left=0 (10-10), top=100 (120-20)

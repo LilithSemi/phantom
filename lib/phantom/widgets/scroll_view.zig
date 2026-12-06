@@ -91,6 +91,7 @@ pub const Scrollable = struct {
     offset: *geom.PhysicalOffset,
     content: *const geom.PhysicalSize,
     viewport: *const geom.PhysicalSize,
+    reveal_top: ?*const f32 = null,
     /// Goes up by one on each offset change made through `set`. Copied into
     /// `ScrollRegion.moved`.
     moved: *u32,
@@ -102,12 +103,33 @@ pub const Scrollable = struct {
     /// A backend that reports where the host scrolled to sets the offset
     /// directly instead, because that change is already on screen.
     pub fn set(self: Scrollable, to: geom.PhysicalOffset) bool {
-        const next = clampOffset(to, self.content.*, self.viewport.*);
+        return self.setLayoutOffset(clampOffset(to, self.content.*, self.viewport.*));
+    }
+
+    /// Correct the offset while laying out new content. The scroll view clamps
+    /// it once the new content size and viewport are both known.
+    pub fn setLayoutOffset(self: Scrollable, next: geom.PhysicalOffset) bool {
         if (next.x == self.offset.x and next.y == self.offset.y) return false;
         self.offset.* = next;
         self.moved.* +%= 1;
         if (self.owner) |o| o.repaint = true;
         return true;
+    }
+
+    pub fn revealInset(self: Scrollable) f32 {
+        const top = self.reveal_top orelse return 0;
+        return @min(top.*, @max(0, self.viewport.height - 1));
+    }
+
+    pub fn reveal(self: Scrollable, rect: geom.PhysicalRect) bool {
+        const top = self.revealInset();
+        var origin = self.offset.*;
+        var visible = self.viewport.*;
+        origin.y += top;
+        visible.height -= top;
+        var next = offsetToShow(origin, rect, visible);
+        next.y -= top;
+        return self.set(next);
     }
 };
 
@@ -145,11 +167,10 @@ pub const Scrollbars = struct {
     const Drag = struct { axis: Axis, grab: f32 };
     const empty: geom.PhysicalRect = .{ .x = 0, .y = 0, .width = 0, .height = 0 };
 
-    pub fn setColors(self: *Scrollbars, parent: ?*Element) void {
-        const colors = if (phantom.inheritedOf(parent, phantom.ThemeData)) |t| t.colors else phantom.ColorScheme.tokyoNight();
-        self.track_color = colors.fg_dim;
-        self.track_color.a = 0.3;
-        self.thumb_color = colors.fg_muted;
+    pub fn setColors(self: *Scrollbars, b: *BuildContext, parent: ?*Element) void {
+        const theme = phantom.inheritedOf(parent, phantom.ThemeData) orelse phantom.theme.defaultTheme(b.owner);
+        self.track_color = theme.color(.scrollbar_track);
+        self.thumb_color = theme.color(.scrollbar_thumb);
     }
 
     /// One bar on one axis: its track in the space of the view's origin, and
@@ -330,7 +351,7 @@ pub const ScrollController = struct {
     /// while detached.
     pub fn scrollIntoView(self: *ScrollController, rect: geom.PhysicalRect) bool {
         const v = self.view orelse return false;
-        _ = v.set(offsetToShow(v.offset.*, rect, v.viewport.*));
+        _ = v.reveal(rect);
         return true;
     }
 
@@ -372,6 +393,11 @@ const RenderScrollView = struct {
     controller: ?*ScrollController = null,
     axis: ScrollView.Axis = .vertical,
     fill_viewport: bool = false,
+    shrink_wrap: bool = false,
+    reveal_top_inset: f32 = 0,
+    reveal_top: f32 = 0,
+    keyboard_navigation: bool = true,
+    arrow_focus: bool = false,
     moved: u32 = 0,
     owner: ?*phantom.BuildOwner = null,
     bars: Scrollbars = .{},
@@ -379,6 +405,7 @@ const RenderScrollView = struct {
     fn layoutFn(base: *RenderObject, c: layout.BoxConstraints) geom.PhysicalSize {
         const self: *RenderScrollView = @fieldParentPtr("base", base);
         self.bars.scale = c.scale;
+        self.reveal_top = self.reveal_top_inset * c.scale;
         var vp = c.biggest();
         if (self.child) |ch| {
             const child_constraints: layout.BoxConstraints = switch (self.axis) {
@@ -411,6 +438,9 @@ const RenderScrollView = struct {
             self.content = geom.PhysicalSize.zero;
         }
         if (self.axis == .horizontal) vp.height = std.math.clamp(self.content.height, c.min_height, c.max_height);
+        if (self.axis == .vertical and self.shrink_wrap and !self.fill_viewport) {
+            vp.height = std.math.clamp(self.content.height, c.min_height, c.max_height);
+        }
         self.viewport = vp;
         self.offset = clampOffset(self.offset, self.content, vp);
         return vp;
@@ -422,8 +452,10 @@ const RenderScrollView = struct {
             .viewport = geom.PhysicalRect.fromOriginSize(offset, base.size),
             .offset = self.offset,
             .content = self.content,
+            .scrollbar = .{ .thumb = self.bars.thumb_color, .track = self.bars.track_color },
             .handlers = &self.handlers,
             .moved = self.moved,
+            .host_scroll_anchor = self.reveal_top_inset == 0,
         });
         if (self.child) |ch| try ch.paint(cv, offset);
         try cv.popScroll();
@@ -452,6 +484,7 @@ const RenderScrollView = struct {
             .offset = &self.offset,
             .content = &self.content,
             .viewport = &self.viewport,
+            .reveal_top = &self.reveal_top,
             .moved = &self.moved,
             .owner = self.owner,
         };
@@ -517,20 +550,42 @@ const RenderScrollView = struct {
         self.base.scroll_offset = &self.offset;
         self.focus_handlers = .{
             .ctx = self,
-            .on_key = onKey,
+            .sequential = self.keyboard_navigation,
+            .on_key = if (self.keyboard_navigation) onKey else null,
+            .reveal_child = revealChild,
+            .arrow_navigation = if (!self.arrow_focus) null else switch (self.axis) {
+                .vertical => .vertical,
+                .horizontal => .horizontal,
+                .both => .both,
+            },
             .id = self.id.text,
             .node = &self.base,
         };
         self.base.focus = &self.focus_handlers;
     }
+
+    fn revealChild(ctx: *anyopaque, rect: geom.PhysicalRect) bool {
+        const self: *RenderScrollView = @ptrCast(@alignCast(ctx));
+        return self.scrollable().reveal(rect);
+    }
 };
 
 pub const ScrollView = struct {
     child: Widget,
+    /// Let this viewport take focus and handle arrow keys. Focused children
+    /// are revealed even when the containing UI handles its own navigation.
+    keyboard_navigation: bool = true,
+    /// Move focus among children with unmodified arrows along the scroll axis.
+    /// Children can consume an arrow themselves before the view moves focus.
+    arrow_focus: bool = false,
     axis: Axis = .vertical,
     /// Make vertical content at least as tall as the viewport, so short content
     /// can be aligned within the viewport while taller content still scrolls.
     fill_viewport: bool = false,
+    /// Let a vertical viewport fit short content and scroll when constrained.
+    shrink_wrap: bool = false,
+    /// Logical pixels at the top covered by fixed content, such as a section header.
+    reveal_top_inset: f32 = 0,
     /// The handle an application scrolls this view through. The view attaches itself
     /// to it on mount and detaches on unmount, so the caller only has to keep the
     /// controller alive for as long as the widget is mounted.
@@ -562,9 +617,13 @@ pub const ScrollView = struct {
             .handlers = .{ .ctx = ro },
             .axis = self.axis,
             .fill_viewport = self.fill_viewport,
+            .shrink_wrap = self.shrink_wrap,
+            .reveal_top_inset = if (std.math.isFinite(self.reveal_top_inset)) @max(0, self.reveal_top_inset) else 0,
+            .keyboard_navigation = self.keyboard_navigation,
+            .arrow_focus = self.arrow_focus,
             .owner = bctx.owner,
         };
-        ro.bars.setColors(parent);
+        ro.bars.setColors(bctx, parent);
         ro.id.set(gpa, self.id) catch |e| {
             gpa.destroy(ro);
             return e;
@@ -596,8 +655,12 @@ pub const ScrollView = struct {
         const ro: *RenderScrollView = @fieldParentPtr("base", el.render_object.?);
         ro.axis = self.axis;
         ro.fill_viewport = self.fill_viewport;
+        ro.shrink_wrap = self.shrink_wrap;
+        ro.reveal_top_inset = if (std.math.isFinite(self.reveal_top_inset)) @max(0, self.reveal_top_inset) else 0;
+        ro.keyboard_navigation = self.keyboard_navigation;
+        ro.arrow_focus = self.arrow_focus;
         try ro.id.set(ro.gpa, self.id);
-        ro.bars.setColors(el.parent);
+        ro.bars.setColors(bctx, el.parent);
         ro.installHandlers();
         ro.attach(self.controller);
         el.child = try el.updateChild(el.child, self.child, bctx);
@@ -659,6 +722,18 @@ test "a vertical ScrollView can fill its viewport for short aligned content" {
     _ = el.render_object.?.layout(layout.BoxConstraints.tight(.{ .width = 100, .height = 100 }));
     const ro: *RenderScrollView = @fieldParentPtr("base", el.render_object.?);
     try std.testing.expectEqual(@as(f32, 100), ro.content.height);
+}
+
+test "a shrink-wrapped vertical ScrollView fits its content up to its height limit" {
+    const box = phantom.ColoredBox{ .color = phantom.Color.rgb(1, 1, 1) };
+    const content = phantom.SizedBox{ .width = 20, .height = 60, .child = box.widget() };
+    const view = ScrollView{ .shrink_wrap = true, .child = content.widget() };
+    var harness = try phantom.testing.mount(std.testing.allocator, view.widget());
+    defer harness.deinit();
+    const render = harness.root.renderObject().?;
+    try std.testing.expectEqual(@as(f32, 60), render.layout(.{ .max_width = 100 }).height);
+    try std.testing.expectEqual(@as(f32, 60), render.layout(.{ .max_width = 100, .max_height = 100 }).height);
+    try std.testing.expectEqual(@as(f32, 40), render.layout(.{ .max_width = 100, .max_height = 40 }).height);
 }
 
 test "a horizontal ScrollView takes the height of its content, inside the constraints" {
@@ -1039,6 +1114,48 @@ test "scrollIntoView brings a row below the viewport just inside the bottom edge
     // Row 0 is above the view, so it comes back to the top.
     try std.testing.expect(ctl.scrollIntoView(.{ .x = 0, .y = 0, .width = 100, .height = 100 }));
     try std.testing.expectEqual(@as(f32, 0), ctl.offset().?.y);
+}
+
+test "focus reveals its target through both scroll views and leaves manual scrolling alone" {
+    const gpa = std.testing.allocator;
+    var outer_ctl: ScrollController = .{};
+    var inner_ctl: ScrollController = .{};
+    var blank = phantom.ColoredBox{ .color = .{} };
+    var short = phantom.SizedBox{ .height = 20, .child = blank.widget() };
+    var lead = phantom.SizedBox{ .height = 140, .child = blank.widget() };
+    var inner_lead = phantom.SizedBox{ .height = 180, .child = blank.widget() };
+    var tail = phantom.SizedBox{ .height = 100, .child = blank.widget() };
+    var near = phantom.Focus{ .id = "near", .child = short.widget() };
+    var far = phantom.Focus{ .id = "far", .child = short.widget() };
+    var inner_content = phantom.Column(.{ .children = &.{ inner_lead.widget(), far.widget(), tail.widget() } });
+    var inner = ScrollView{ .controller = &inner_ctl, .keyboard_navigation = false, .child = inner_content.widget() };
+    var bounded = phantom.SizedBox{ .height = 80, .child = inner.widget() };
+    var outer_content = phantom.Column(.{ .children = &.{ near.widget(), lead.widget(), bounded.widget(), tail.widget() } });
+    var outer = ScrollView{ .controller = &outer_ctl, .child = outer_content.widget() };
+    var harness = try phantom.testing.mount(gpa, outer.widget());
+    defer harness.deinit();
+    harness.viewport = .{ .width = 200, .height = 100 };
+    try harness.collectFocus();
+    try std.testing.expect(harness.focus.focusById("far"));
+    // This target is focused before it has geometry from its first paint.
+    try harness.pump();
+    try std.testing.expectEqual(@as(f32, 120), inner_ctl.offset().?.y);
+    try std.testing.expectEqual(@as(f32, 140), outer_ctl.offset().?.y);
+
+    try std.testing.expect(outer_ctl.jumpTo(.zero));
+    try harness.pump();
+    try std.testing.expectEqual(@as(f32, 0), outer_ctl.offset().?.y);
+    try std.testing.expectEqualStrings("far", harness.focus.focusedId().?);
+
+    try std.testing.expect(harness.focus.focusById("near"));
+    try std.testing.expect(harness.focus.dispatch(.{ .keysym = .tab }));
+    try harness.pump();
+    try std.testing.expectEqualStrings("far", harness.focus.focusedId().?);
+    try std.testing.expectEqual(@as(f32, 140), outer_ctl.offset().?.y);
+    try std.testing.expect(harness.focus.dispatch(.{ .keysym = .tab, .mods = .{ .shift = true } }));
+    try harness.pump();
+    try std.testing.expectEqualStrings("near", harness.focus.focusedId().?);
+    try std.testing.expectEqual(@as(f32, 0), outer_ctl.offset().?.y);
 }
 
 test "showChild scrolls a child render object into view and lands on the same offset twice" {

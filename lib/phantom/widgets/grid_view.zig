@@ -1,6 +1,4 @@
-//! A scrolling grid of equally sized children. This is the launcher grid: a fixed
-//! number of columns, every tile the same size, and as many rows as the item count
-//! needs.
+//! A scrolling grid of equally sized children with fixed or width-dependent columns.
 //!
 //! What it borrows rather than reinvents:
 //!   * `flex.zig` for the multi-child handling: the children element slot, the
@@ -59,7 +57,7 @@ fn metricsFor(width: f32, columns: u32, spacing: f32, aspect_ratio: f32) Metrics
 /// The number of rows `count` items need in `columns` columns.
 fn rowsFor(count: usize, columns: u32) usize {
     if (count == 0) return 0;
-    return (count + columns - 1) / columns;
+    return 1 + (count - 1) / columns;
 }
 
 const RenderGridView = struct {
@@ -69,6 +67,9 @@ const RenderGridView = struct {
     /// invisible on screen, so it must never fail silently.
     sink: ?*phantom.FaultSink = null,
     columns: u32,
+    min_tile_width: ?f32 = null,
+    laid_out_columns: u32 = 1,
+    shrink_wrap: bool = false,
     /// Logical gap between tiles on both axes. layoutFn scales it.
     spacing: f32,
     aspect_ratio: f32,
@@ -79,6 +80,7 @@ const RenderGridView = struct {
     viewport: geom.PhysicalSize = geom.PhysicalSize.zero,
     handlers: pointer.PointerHandlers,
     focus_handlers: phantom.FocusHandlers = undefined,
+    element: ?*Element = null,
     /// The copy of the config id that `focus_handlers.id` points at. Owned,
     /// because the config it comes from lives in the per-frame build arena.
     id: phantom.focus.OwnedId = .{},
@@ -94,21 +96,25 @@ const RenderGridView = struct {
 
     fn layoutFn(base: *RenderObject, c: layout.BoxConstraints) geom.PhysicalSize {
         const self: *RenderGridView = @fieldParentPtr("base", base);
-        const vp = c.biggest();
+        var vp = c.biggest();
         self.bars.scale = c.scale;
-        self.viewport = vp;
         self.offsets.clearRetainingCapacity();
 
-        const count = self.children.items.len;
-        if (count == 0) {
-            // An empty grid takes no content, so there is nothing to scroll and
-            // nothing to paint. The box itself still fills what it was offered.
-            self.content = geom.PhysicalSize.zero;
-            self.offset = scroll_view.clampOffset(self.offset, self.content, vp);
-            return vp;
+        var spacing = self.spacing * c.scale;
+        var columns = self.columns;
+        var adaptive = false;
+        if (self.min_tile_width) |logical_min| {
+            const minimum = logical_min * c.scale;
+            if (std.math.isFinite(minimum) and minimum > 0) {
+                adaptive = true;
+                spacing = if (std.math.isFinite(spacing)) @max(0, spacing) else 0;
+                if (!std.math.isFinite(c.max_width)) vp.width = @max(vp.width, minimum);
+                const fitting = @floor((@as(f64, vp.width) + spacing) / (@as(f64, minimum) + spacing));
+                columns = @intFromFloat(std.math.clamp(fitting, 1, @as(f64, @floatFromInt(std.math.maxInt(u32)))));
+            }
         }
-
-        const m = metricsFor(vp.width, self.columns, self.spacing * c.scale, self.aspect_ratio);
+        const m = metricsFor(vp.width, columns, spacing, self.aspect_ratio);
+        const count = self.children.items.len;
         self.offsets.ensureTotalCapacity(self.gpa, count) catch {
             self.reportOom("out of memory reserving GridView tile offsets");
         };
@@ -132,15 +138,35 @@ const RenderGridView = struct {
         }
 
         const rows = rowsFor(count, m.columns);
-        const rows_f: f32 = @floatFromInt(rows);
-        // The gap sits BETWEEN rows, so the last row contributes no gap. Counting
-        // one gap per row would leave a strip of empty scroll at the bottom.
-        self.content = .{
+        // The gap sits between rows, so it contributes nothing after the last row.
+        const height = if (rows == 0) 0 else @as(f32, @floatFromInt(rows)) * m.step_y - (m.step_y - m.item_height);
+        if (self.shrink_wrap) vp.height = std.math.clamp(height, c.min_height, c.max_height);
+        const current_content: geom.PhysicalSize = if (count == 0) .zero else .{
             .width = vp.width,
-            .height = rows_f * m.step_y - (m.step_y - m.item_height),
+            .height = height,
         };
+        if (adaptive and (m.columns != self.laid_out_columns or
+            !std.meta.eql(vp, self.viewport) or !std.meta.eql(current_content, self.content)))
+        {
+            self.revealFocusedTile();
+        }
+        self.laid_out_columns = m.columns;
+        self.viewport = vp;
+        self.content = current_content;
         self.offset = scroll_view.clampOffset(self.offset, self.content, vp);
         return vp;
+    }
+
+    fn revealFocusedTile(self: *RenderGridView) void {
+        const owner = self.owner orelse return;
+        const manager = owner.focus orelse return;
+        const current = manager.current orelse return;
+        var ancestor = current.parent;
+        while (ancestor) |handler| : (ancestor = handler.parent) {
+            if (handler != &self.focus_handlers) continue;
+            manager.reveal_pending = true;
+            return;
+        }
     }
 
     fn paintFn(base: *RenderObject, cv: *Canvas, offset: geom.PhysicalOffset) anyerror!void {
@@ -149,6 +175,7 @@ const RenderGridView = struct {
             .viewport = geom.PhysicalRect.fromOriginSize(offset, base.size),
             .offset = self.offset,
             .content = self.content,
+            .scrollbar = .{ .thumb = self.bars.thumb_color, .track = self.bars.track_color },
             .handlers = &self.handlers,
             .moved = self.moved,
         });
@@ -236,17 +263,71 @@ const RenderGridView = struct {
     fn onKey(ctx: *anyopaque, ev: phantom.input.KeyEvent) bool {
         const self: *RenderGridView = @ptrCast(@alignCast(ctx));
         if (ev.action == .release) return false;
+        if (self.focus_handlers.tab_group and ev.mods.none() and self.moveCell(ev.keysym)) return true;
         const dy = scroll_view.keyScrollDelta(ev.keysym, self.base.size.height, self.content.height) orelse return false;
         _ = scrollThunk(self, 0, dy);
         return true;
     }
 
-    fn installHandlers(self: *RenderGridView) void {
+    fn moveCell(self: *RenderGridView, key: phantom.input.Keysym) bool {
+        switch (key) {
+            .up, .down, .left, .right => {},
+            else => return false,
+        }
+        const grid = self.element orelse return false;
+        const manager = grid.owner.focus orelse return false;
+        const current = manager.current orelse return false;
+        const cells = grid.children.items;
+        if (current == &self.focus_handlers) {
+            for (cells) |cell| {
+                if (focusCell(manager, cell)) return true;
+            }
+            return false;
+        }
+        var cell = current.element orelse return false;
+        while (cell.parent != grid) cell = cell.parent orelse return false;
+        const rendered = self.children.items;
+        const index = std.mem.indexOfScalar(*RenderObject, rendered, cell.renderObject() orelse return false) orelse return false;
+        const columns: usize = self.laid_out_columns;
+        var next = index;
+        while (true) {
+            next = switch (key) {
+                .up => if (next >= columns) next - columns else break,
+                .down => next +| columns,
+                .left => if (next % columns != 0) next - 1 else break,
+                .right => if (next % columns + 1 < columns) next + 1 else break,
+                else => unreachable,
+            };
+            if (next >= rendered.len) break;
+            for (cells) |target| {
+                if (target.renderObject() == rendered[next] and focusCell(manager, target)) return true;
+            }
+        }
+        return true;
+    }
+
+    fn focusCell(manager: *phantom.FocusManager, cell: *Element) bool {
+        if (cell.render_object) |ro| if (ro.focus) |handler| {
+            if (manager.focusNode(handler)) return true;
+        };
+        if (cell.child) |child| if (focusCell(manager, child)) return true;
+        for (cell.children.items) |child| {
+            if (focusCell(manager, child)) return true;
+        }
+        return false;
+    }
+
+    fn installHandlers(self: *RenderGridView, cell_navigation: bool) void {
         self.handlers = .{ .ctx = self, .on_scroll = scrollThunk, .on_scroll_to = scrollToThunk, .on_down = downThunk, .on_move = moveThunk, .on_up = upThunk };
         self.base.pointer = &self.handlers;
         self.base.scroll_offset = &self.offset;
-        self.focus_handlers = .{ .ctx = self, .on_key = onKey, .node = &self.base, .id = self.id.text };
+        self.focus_handlers = .{ .ctx = self, .on_key = onKey, .reveal_child = revealChild, .node = &self.base, .id = self.id.text, .tab_group = cell_navigation };
         self.base.focus = &self.focus_handlers;
+    }
+
+    fn revealChild(ctx: *anyopaque, rect: geom.PhysicalRect) bool {
+        const self: *RenderGridView = @ptrCast(@alignCast(ctx));
+        return self.scrollable().reveal(rect);
     }
 };
 
@@ -254,6 +335,11 @@ pub const GridView = struct {
     /// How many tiles fit across. Zero is read as one, because a grid with no
     /// columns has nowhere to put a tile.
     columns: u32 = 1,
+    /// Fit as many columns as possible at this logical width, including the gaps.
+    /// Below the minimum, one tile uses the available width.
+    min_tile_width: ?f32 = null,
+    /// Fit the content height up to the parent's height limit.
+    shrink_wrap: bool = false,
     /// Logical gap between tiles, on both axes.
     spacing: f32 = 0,
     /// Tile width divided by tile height. The width comes from the columns and
@@ -262,6 +348,8 @@ pub const GridView = struct {
     aspect_ratio: f32 = 1,
     /// A name the application can move the focus to. See `FocusManager.focusById`.
     id: ?[]const u8 = null,
+    /// Use one Tab stop for the grid and move between focusable tiles with arrows.
+    cell_navigation: bool = false,
     /// The handle an application scrolls this grid through. `ScrollController`
     /// drives a `ScrollView` exactly the same way.
     controller: ?*scroll_view.ScrollController = null,
@@ -299,17 +387,19 @@ pub const GridView = struct {
             .sink = bctx.owner.sink,
             .owner = bctx.owner,
             .columns = self.columns,
+            .min_tile_width = self.min_tile_width,
+            .shrink_wrap = self.shrink_wrap,
             .spacing = self.spacing,
             .aspect_ratio = self.aspect_ratio,
             .handlers = .{ .ctx = rg },
         };
-        rg.bars.setColors(parent);
+        rg.bars.setColors(bctx, parent);
         // Before `installHandlers`, which reads the id into the focus handlers.
         rg.id.set(gpa, self.id) catch |e| {
             gpa.destroy(rg);
             return e;
         };
-        rg.installHandlers();
+        rg.installHandlers(self.cell_navigation);
         rg.attach(self.controller);
         const el = gpa.create(Element) catch |e| {
             rg.detach();
@@ -326,6 +416,7 @@ pub const GridView = struct {
             .depth = phantom.widget.depthOf(parent),
         };
         errdefer el.deinit(gpa);
+        rg.element = el;
         try el.updateChildren(self.children, bctx);
         syncChildren(rg, el, gpa);
         return el;
@@ -335,13 +426,16 @@ pub const GridView = struct {
         const self: *const GridView = @ptrCast(@alignCast(ptr));
         const rg: *RenderGridView = @fieldParentPtr("base", el.render_object.?);
         rg.columns = self.columns;
+        rg.min_tile_width = self.min_tile_width;
+        rg.shrink_wrap = self.shrink_wrap;
         rg.spacing = self.spacing;
         rg.aspect_ratio = self.aspect_ratio;
-        rg.bars.setColors(el.parent);
-        // A rebuild can rename the grid or move the controller to another
-        // widget, so both are re-read and the handlers re-installed.
+        rg.bars.setColors(bctx, el.parent);
+        // Keep the focus handler and its remembered Tab target across rebuilds.
         try rg.id.set(bctx.owner.gpa, self.id);
-        rg.installHandlers();
+        rg.focus_handlers.id = rg.id.text;
+        if (!self.cell_navigation) rg.focus_handlers.tab_last = null;
+        rg.focus_handlers.tab_group = self.cell_navigation;
         rg.attach(self.controller);
         try el.updateChildren(self.children, bctx);
         syncChildren(rg, el, bctx.owner.gpa);
@@ -835,6 +929,53 @@ test "a named GridView takes the focus by that name" {
     try std.testing.expectEqualStrings("launcher", h.focus.focusedId().?);
 }
 
+test "GridView uses one Tab stop and arrows skip disabled cells without leaving the row or column" {
+    const gpa = std.testing.allocator;
+    var box = phantom.ColoredBox{ .color = .{} };
+    var tiles: [8]phantom.Focus = undefined;
+    var children: [tiles.len]Widget = undefined;
+    const ids = [_][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h" };
+    for (&tiles, &children, ids, 0..) |*tile, *child, id, index| {
+        tile.* = .{ .id = id, .enabled = index != 1 and index != 5, .child = box.widget() };
+        child.* = tile.widget();
+    }
+    var controller: scroll_view.ScrollController = .{};
+    var grid = GridView{ .columns = 3, .cell_navigation = true, .controller = &controller, .children = &children };
+    var bounded = phantom.SizedBox{ .height = 100, .child = grid.widget() };
+    var spacer = phantom.SizedBox{ .height = 20, .child = box.widget() };
+    var before = phantom.Focus{ .id = "before", .child = spacer.widget() };
+    var after = phantom.Focus{ .id = "after", .child = spacer.widget() };
+    var root = phantom.Column(.{ .children = &.{ before.widget(), bounded.widget(), after.widget() } });
+    var h = try testing.mount(gpa, root.widget());
+    defer h.deinit();
+    h.viewport = .{ .width = 300, .height = 140 };
+    try h.pump();
+    try h.collectFocus();
+    try std.testing.expect(h.focus.focusById("before"));
+    const Key = struct { key: phantom.input.Keysym, target: []const u8 };
+    const sequence = [_]Key{
+        .{ .key = .tab, .target = "a" },
+        .{ .key = .right, .target = "c" },
+        .{ .key = .right, .target = "c" },
+        .{ .key = .down, .target = "c" },
+        .{ .key = .left, .target = "a" },
+        .{ .key = .down, .target = "d" },
+        .{ .key = .down, .target = "g" },
+        .{ .key = .right, .target = "h" },
+        .{ .key = .tab, .target = "after" },
+    };
+    for (sequence) |step| {
+        try std.testing.expect(h.focus.dispatch(.{ .keysym = step.key }));
+        try std.testing.expectEqualStrings(step.target, h.focus.focusedId().?);
+        try h.pump();
+    }
+    try std.testing.expectEqual(@as(f32, 200), controller.offset().?.y);
+    try std.testing.expect(h.focus.dispatch(.{ .keysym = .tab, .mods = .{ .shift = true } }));
+    try std.testing.expectEqualStrings("h", h.focus.focusedId().?);
+    try std.testing.expect(h.focus.dispatch(.{ .keysym = .tab, .mods = .{ .shift = true } }));
+    try std.testing.expectEqualStrings("before", h.focus.focusedId().?);
+}
+
 test "an overflowing grid draws a scrollbar after its tiles" {
     const gpa = std.testing.allocator;
     var boxes: [6]phantom.ColoredBox = undefined;
@@ -859,4 +1000,73 @@ test "an overflowing grid draws a scrollbar after its tiles" {
     h.tapAt(.{ .x = 97, .y = 55 });
     try h.pump();
     try std.testing.expectEqual(@as(f32, 60), (pushScrollOf(h.canvas.list.primitives.items) orelse return error.NoPushScroll).offset.y);
+}
+
+test "adaptive columns reflow the focused tile and use the new row stride for arrows" {
+    const gpa = std.testing.allocator;
+    const box = phantom.ColoredBox{ .color = .{} };
+    const ids = [_][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h", "i" };
+    var tiles: [ids.len]phantom.Focus = undefined;
+    var children: [ids.len]Widget = undefined;
+    for (&tiles, &children, ids) |*tile, *child, id| {
+        tile.* = .{ .id = id, .child = box.widget() };
+        child.* = tile.widget();
+    }
+    var scroll: scroll_view.ScrollController = .{};
+    const grid = GridView{
+        .min_tile_width = 100,
+        .spacing = 10,
+        .cell_navigation = true,
+        .controller = &scroll,
+        .children = &children,
+    };
+    var h = try testing.mount(gpa, grid.widget());
+    defer h.deinit();
+    h.viewport = .{ .width = 340, .height = 130 };
+    try h.pump();
+    try h.collectFocus();
+    try std.testing.expect(h.focus.focusById("e"));
+    try h.pump();
+    const focused_tile = h.focus.currentNode().?;
+    try std.testing.expect(h.focus.boundsById("e").?.x > 100);
+
+    h.viewport.width = 240;
+    try h.pump();
+    try std.testing.expectEqual(focused_tile, h.focus.currentNode().?);
+    try std.testing.expectEqualStrings("e", h.focus.focusedId().?);
+    const bounds = h.focus.boundsById("e").?;
+    try std.testing.expectEqual(@as(f32, 0), bounds.x);
+    try std.testing.expect(bounds.y >= 0 and bounds.y + bounds.height <= h.viewport.height);
+    try std.testing.expect(scroll.offset().?.y >= 235);
+
+    try std.testing.expect(h.focus.dispatch(.{ .keysym = .down }));
+    try std.testing.expectEqualStrings("g", h.focus.focusedId().?);
+    try std.testing.expect(h.focus.dispatch(.{ .keysym = .right }));
+    try std.testing.expectEqualStrings("h", h.focus.focusedId().?);
+
+    h.viewport.width = 85;
+    try h.pump();
+    try std.testing.expectEqual(@as(f32, 85), h.focus.boundsById("h").?.width);
+    try std.testing.expect(h.focus.dispatch(.{ .keysym = .down }));
+    try std.testing.expectEqualStrings("i", h.focus.focusedId().?);
+}
+
+test "an adaptive shrink-wrapped grid uses the available width and height at view scale" {
+    const box = phantom.ColoredBox{ .color = .{} };
+    const child = box.widget();
+    const grid = GridView{
+        .min_tile_width = 100,
+        .spacing = 10,
+        .shrink_wrap = true,
+        .children = &.{ child, child, child, child },
+    };
+    var h = try testing.mount(std.testing.allocator, grid.widget());
+    defer h.deinit();
+    const render = h.root.renderObject().?;
+    try std.testing.expectEqual(geom.PhysicalSize{ .width = 640, .height = 420 }, render.layout(.{
+        .max_width = 640,
+        .scale = 2,
+    }));
+    try std.testing.expectEqual(@as(f32, 250), render.layout(.{ .max_width = 640, .max_height = 250, .scale = 2 }).height);
+    try std.testing.expectEqual(geom.PhysicalSize{ .width = 100, .height = 430 }, render.layout(.{}));
 }

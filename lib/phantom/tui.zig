@@ -1025,7 +1025,7 @@ pub const Session = struct {
         const ro = self.el.renderObject() orelse return error.NoRootRenderObject;
         // The dpr is the scale, exactly as the window backend does it.
         _ = ro.layout(phantom.BoxConstraints.tightScaled(self.viewport, self.dpr));
-        try ro.paint(&self.canvas, phantom.PhysicalOffset.zero);
+        try self.focus_mgr.paintWithPopup(ro, &self.canvas, self.owner.popup);
 
         self.frame.clearRetainingCapacity();
         // Only the selected mode ever writes to the screen. Cells and pixels are
@@ -1219,8 +1219,10 @@ pub const Session = struct {
                     self.last_point = mousePoint(m, self.cell_w, self.cell_h);
                     switch (m.kind) {
                         .move => self.dispatch.move(self.el, self.last_point),
-                        .down => self.dispatch.down(self.el, self.last_point),
-                        .up => self.dispatch.up(self.el, self.last_point),
+                        .down => if (m.button == 2) {
+                            _ = phantom.input.Dispatcher.contextMenu(self.el, self.last_point);
+                        } else self.dispatch.down(self.el, self.last_point),
+                        .up => if (m.button != 2) self.dispatch.up(self.el, self.last_point),
                         .scroll => {
                             const s = scrollPixels(m, self.cell_w, self.cell_h);
                             self.dispatch.scroll(self.el, self.last_point, s.dx, s.dy);

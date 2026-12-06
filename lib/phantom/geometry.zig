@@ -8,6 +8,22 @@ pub const Color = struct {
     pub fn rgb(r: f32, g: f32, b: f32) Color {
         return .{ .r = r, .g = g, .b = b, .a = 1 };
     }
+    /// WCAG relative luminance contrast for opaque sRGB colors.
+    pub fn contrastRatio(a: Color, b: Color) f32 {
+        const first = a.luminance();
+        const second = b.luminance();
+        return (@max(first, second) + 0.05) / (@min(first, second) + 0.05);
+    }
+
+    fn luminance(color: Color) f32 {
+        return 0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b);
+    }
+
+    fn linear(channel: f32) f32 {
+        const value = std.math.clamp(channel, 0, 1);
+        return if (value <= 0.04045) value / 12.92 else std.math.pow(f32, (value + 0.055) / 1.055, 2.4);
+    }
+
     pub fn mix(a: Color, b: Color, t: f32) Color {
         return .{ .r = a.r + (b.r - a.r) * t, .g = a.g + (b.g - a.g) * t, .b = a.b + (b.b - a.b) * t, .a = a.a + (b.a - a.a) * t };
     }

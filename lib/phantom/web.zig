@@ -241,7 +241,18 @@ pub const WebApp = struct {
             // is worse than a page whose Tab order is short.
             self.sink.report(.oom, "the web focus order was not rebuilt");
         };
-        return self.paint(canvas);
+        canvas.accessibility_enabled = true;
+        defer canvas.accessibility_enabled = false;
+        if (!self.paint(canvas)) return false;
+        canvas.list.announcement = self.owner.announcement;
+        canvas.list.semantics = phantom.semantics.collect(self.arena.allocator(), self.root, &self.focus) catch blk: {
+            self.sink.report(.oom, "the web accessibility tree was not rebuilt");
+            for (canvas.list.primitives.items) |*primitive| {
+                if (primitive.* == .text) primitive.text.accessibility_hidden = false;
+            }
+            break :blk &.{};
+        };
+        return true;
     }
 
     /// Lay out and paint the tree into `canvas`. Returns false when the tree
@@ -252,7 +263,7 @@ pub const WebApp = struct {
         _ = ro.layout(phantom.BoxConstraints.tightScaled(physical, self.view.metrics.text_scale));
         // A dropped frame leaves the previous DOM on screen, which is
         // indistinguishable from "nothing changed" unless it is recorded.
-        ro.paint(canvas, phantom.PhysicalOffset.zero) catch |err| {
+        self.focus.paintWithPopup(ro, canvas, self.owner.popup) catch |err| {
             self.sink.report(.render_failed, @errorName(err));
         };
         return true;
@@ -333,6 +344,48 @@ pub const WebApp = struct {
         self.render();
     }
 
+    pub fn dispatchHover(self: *WebApp, point: ?phantom.PhysicalOffset) void {
+        if (point) |position| {
+            self.dispatcher.move(self.root, position);
+        } else {
+            if (self.focus.tooltip) |tooltip| tooltip.pointerMoved(null);
+            self.dispatcher.clearHover(.zero);
+        }
+    }
+
+    pub fn dispatchDrag(self: *WebApp, x: f32, y: f32, phase: enum { down, move, up, cancel }) bool {
+        const point: phantom.PhysicalOffset = .{ .x = x, .y = y };
+        switch (phase) {
+            .down => {
+                const handler = phantom.input.hitTest(self.root, point) orelse return false;
+                if (!handler.captures_drag) return false;
+                self.dispatcher.down(self.root, point);
+            },
+            .move, .up, .cancel => {
+                const handler = self.dispatcher.pressed orelse return false;
+                if (!handler.captures_drag) return false;
+                switch (phase) {
+                    .move => self.dispatcher.move(self.root, point),
+                    .up => self.dispatcher.up(self.root, point),
+                    .cancel => self.dispatcher.cancel(),
+                    .down => unreachable,
+                }
+            },
+        }
+        self.render();
+        return true;
+    }
+
+    pub fn hasContextMenu(self: *WebApp, x: f32, y: f32) bool {
+        if (self.owner.popup != null) return true;
+        const target = phantom.input.hitTest(self.root, .{ .x = x, .y = y }) orelse return false;
+        return target.on_context_menu != null;
+    }
+
+    pub fn dispatchContextMenu(self: *WebApp, x: f32, y: f32) void {
+        if (phantom.input.Dispatcher.contextMenu(self.root, .{ .x = x, .y = y })) self.render();
+    }
+
     /// Move the keyboard focus to whatever takes it under `p`.
     ///
     /// A browser gives a page one focus of its own and no more, so nothing else
@@ -359,6 +412,12 @@ pub const WebApp = struct {
         // used key usually marks something dirty, and the page's animation frame
         // would draw it a frame later; drawing here as well is what keeps a host
         // that runs no frame loop showing what the user typed.
+        if (used) self.render();
+        return used;
+    }
+
+    pub fn dispatchAccessibility(self: *WebApp, id: phantom.semantics.Id, action: phantom.semantics.Action) bool {
+        const used = phantom.semantics.perform(self.root, &self.focus, id, action);
         if (used) self.render();
         return used;
     }
@@ -1184,6 +1243,7 @@ pub fn mount(
         .show_notification = if (ops.show_notification != null) showNotificationThunk else null,
         .read_clipboard = if (ops.read_clipboard != null) readClipboardThunk else null,
         .write_clipboard = if (ops.write_clipboard != null) writeClipboardThunk else null,
+        .clipboard_paste_event = true,
         .lifecycle_state = lifecycleStateThunk,
         .set_lifecycle_sink = setLifecycleSinkThunk,
         .strategy = strategy,
@@ -1591,18 +1651,28 @@ test "a render that fails drops the scroll targets and keeps the navigation rese
         if (!failing.has_induced_failure) break;
     }
     try std.testing.expect(fail_index < 256);
-    const fail_at = dom_fail orelse return error.TestNoDomFailure;
+    if (dom_fail == null) return error.TestNoDomFailure;
 
     // The next good render takes the reset that the failed render kept.
-    rec.setScrollOffset(div, .{ .x = 0, .y = 300 });
-    app.owner.route_changed = true;
-    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_at });
-    const next = 1 - app.page.live;
-    app.page.arenas[next].promote(gpa).deinit();
-    app.page.arenas[next] = .init;
-    app.gpa = failing.allocator();
-    app.render();
-    app.gpa = gpa;
+    // The failing index is searched again, as the allocation count depends on the state.
+    var failed_again = false;
+    fail_index = 0;
+    while (fail_index < 256) : (fail_index += 1) {
+        rec.setScrollOffset(div, .{ .x = 0, .y = 300 });
+        app.owner.route_changed = true;
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        const next = 1 - app.page.live;
+        app.page.arenas[next].promote(gpa).deinit();
+        app.page.arenas[next] = .init;
+        app.gpa = failing.allocator();
+        app.render();
+        app.gpa = gpa;
+        if (app.owner.route_changed) {
+            failed_again = true;
+            break;
+        }
+    }
+    try std.testing.expect(failed_again);
     try std.testing.expect(app.owner.route_changed);
     try std.testing.expect(app.owner.repaint);
     app.scrollChanged(0, 0, 300);
@@ -2900,6 +2970,6 @@ test "the hydration frame is at the server dpr, and the real dpr then patches th
     try std.testing.expectEqual(@as(?phantom.FaultSink.Fault, null), app.sink.first);
     try std.testing.expect(app.page.last != null);
     try std.testing.expectEqual(@as(usize, 1), countOccurrences(rec.log.items, "createElement"));
-    try std.testing.expect(logHas(rec.log.items, "setTextContent(104,2x)"));
+    try std.testing.expectEqual(@as(usize, 1), countOccurrences(rec.log.items, ",2x)"));
     try std.testing.expect(!logHas(rec.log.items, "clearChildren(1)"));
 }

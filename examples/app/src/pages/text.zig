@@ -29,19 +29,21 @@ const markdown_source =
 pub fn build(b: *phantom.BuildContext) phantom.Widget {
     const theme = phantom.Theme.of(b);
     const c = theme.colors;
-    const sizes = gallery.spacedRow(b, 16, .center, &.{
+    const size_samples = [_]phantom.Widget{
         gallery.text(b, "Small", .{ .size = 14 }),
         gallery.text(b, "Body", .{}),
         gallery.text(b, "Large", .{ .size = 36 }),
         gallery.text(b, "Heading", .{ .font = theme.heading_font, .size = 36 }),
-    });
-    const colours = gallery.spacedRow(b, 16, .center, &.{
+    };
+    const colour_samples = [_]phantom.Widget{
         gallery.text(b, "Blue", .{ .color = c.blue }),
         gallery.text(b, "Green", .{ .color = c.green }),
         gallery.text(b, "Yellow", .{ .color = c.yellow }),
         gallery.text(b, "Red", .{ .color = c.red }),
         gallery.text(b, "Muted", .{ .color = c.fg_muted }),
-    });
+    };
+    const sizes = gallery.wrappedRow(b, 16, .center, &size_samples);
+    const colours = gallery.wrappedRow(b, 16, .center, &colour_samples);
     const wrapped = b.new(phantom.SizedBox{
         .width = 360,
         .child = gallery.text(b, "This text has wrap on, so it breaks at the edge of its 360 unit box instead of running past it.", .{ .wrap = true, .size = 18 }),
@@ -96,7 +98,7 @@ const RichDemo = struct {
             });
             return gallery.spacedColumn(b, 8, &.{
                 b.new(phantom.SizedBox{ .width = 560, .child = rich.widget() }).widget(),
-                gallery.text(b, s.shown, .{ .size = 16, .color = theme.colors.fg_muted }),
+                gallery.text(b, s.shown, .{ .size = theme.typography.caption, .color = theme.colors.fg_muted }),
             });
         }
     };

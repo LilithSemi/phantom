@@ -622,7 +622,7 @@ pub const Session = struct {
         self.canvas.clear();
         const ro = self.el.renderObject() orelse return error.NoRootRenderObject;
         _ = ro.layout(phantom.BoxConstraints.tightScaled(physical, effective_scale));
-        try ro.paint(&self.canvas, phantom.PhysicalOffset.zero);
+        try self.focus.paintWithPopup(ro, &self.canvas, self.owner.popup);
         const background = if (self.transparent_background)
             phantom.Color{ .r = 0, .g = 0, .b = 0, .a = 0 }
         else

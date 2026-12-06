@@ -382,6 +382,7 @@ pub const Session = struct {
             else
                 LinuxPlatformHost.init(gpa, io, session_bus_address);
             errdefer self.platform_host.deinit();
+            if (environ) |env| self.platform_host.configureClipboard(env);
             self.owner.platform = self.platform_host.asPlatform();
         } else {
             self.platform_host = {};
@@ -453,6 +454,13 @@ pub const Session = struct {
         self.scale = 1.0;
         self.running = true;
         self.drew_frame = false;
+        if (linux_open_url_builds) if (environ) |env| {
+            if (std.mem.eql(u8, env.get("PHANTOM_ATSPI") orelse "", "1")) {
+                self.platform_host.startAccessibility(opts.title, self.el, &self.focus_mgr) catch |err| {
+                    std.log.warn("AT-SPI bridge unavailable: {s}", .{@errorName(err)});
+                };
+            }
+        };
     }
 
     /// Put back everything `init` set up, tree first and window last, so nothing
@@ -482,6 +490,7 @@ pub const Session = struct {
     /// because a terminal has nothing to hold a frame back.
     pub fn step(self: *Session) !bool {
         if (!self.running) return false;
+        if (linux_open_url_builds) self.platform_host.poll();
         if (self.host) |*host| try host.pump();
 
         // Drain already-ready parent-compositor events before testing frame
@@ -490,7 +499,11 @@ pub const Session = struct {
         // frame and remain invisible until a later unrelated client/input event.
         try self.ctx.poll(0, handleEvent, self);
         self.drew_frame = self.ctx.renderAvailable(self.surface.id);
-        if (self.drew_frame) try self.renderFrame();
+        if (self.drew_frame) {
+            if (linux_open_url_builds) self.platform_host.prepareAccessibilityFrame();
+            try self.renderFrame();
+            if (linux_open_url_builds) self.platform_host.finishAccessibilityFrame();
+        }
         try self.ctx.poll(self.opts.poll_ms, handleEvent, self);
         // A hosted client may have written requests while the outer Wayland
         // connection was waiting. Service and flush those requests on this
@@ -558,7 +571,7 @@ pub const Session = struct {
         self.canvas.clear();
         const ro = self.el.renderObject() orelse return error.NoRootRenderObject;
         _ = ro.layout(phantom.BoxConstraints.tightScaled(vp, self.scale));
-        try ro.paint(&self.canvas, phantom.PhysicalOffset.zero);
+        try self.focus_mgr.paintWithPopup(ro, &self.canvas, self.owner.popup);
         try self.backend.render(
             rt.context.*,
             rt.target,
@@ -601,6 +614,7 @@ pub const Session = struct {
         switch (ev) {
             .window_configured => |cfg| {
                 if (cfg.surface != self.surface.id) return;
+                if (linux_open_url_builds) self.platform_host.setAccessibilityActive(cfg.state.activated);
                 self.chrome.visible = !self.mobile and !cfg.state.fullscreen and cfg.decoration_mode == .client_side and self.ctx.capabilities().window_chrome;
                 self.chrome.maximized = cfg.state.maximized;
                 self.chrome.changed();
@@ -622,6 +636,10 @@ pub const Session = struct {
                     else
                         false;
                     if (!hosted) {
+                        if (btn.button == 0x111) {
+                            if (pressed) _ = phantom.input.Dispatcher.contextMenu(self.el, self.last_point);
+                            return;
+                        }
                         if (self.host) |*host| if (pressed) host.clearFocus();
                         if (pressed) self.dispatcher.down(self.el, self.last_point) else self.dispatcher.up(self.el, self.last_point);
                     }

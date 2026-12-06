@@ -54,6 +54,12 @@ views: std.AutoHashMapUnmanaged(u32, *View) = .empty,
 active_view: ?u32 = null,
 /// Monotonically increasing counter used to assign unique ids to new views.
 next_view_id: u32 = 0,
+/// Monotonic within this owner so a remounted control gets a fresh identity.
+next_semantics_id: @import("semantics.zig").Id = 0,
+announcement: @import("semantics.zig").Announcement = .{},
+radio_revision: u64 = 0,
+disclosure_revision: u64 = 0,
+validation_revision: u64 = 0,
 /// The active pointer Dispatcher for this instance (set by App.run / the web
 /// mount / the test harness). Element.deinit uses it to forget the freed render
 /// object's pointer handlers so hovered/pressed can never dangle. Null when no
@@ -62,6 +68,8 @@ dispatcher: ?*input_mod.Dispatcher = null,
 /// Set by the entry point that owns a focus manager. Null when nothing routes keys,
 /// which is every backend except the terminal today.
 focus: ?*@import("focus.zig").FocusManager = null,
+popup: ?Popup = null,
+
 /// Native nested-compositor host, type-erased to keep the portable widget core
 /// free of Wayland and Prism types.
 compositor_host: ?*anyopaque = null,
@@ -94,6 +102,10 @@ route_changed: bool = false,
 /// frame only on request, so it renders when this is set and then clears it.
 /// Backends that draw every frame ignore it.
 repaint: bool = false,
+/// Keeps copy and paste available inside a tree on hosts without a clipboard.
+clipboard_text: std.ArrayList(u8) = .empty,
+clipboard_read_pending: bool = false,
+clipboard_target: ?*@import("focus.zig").FocusHandlers = null,
 /// Made on the first `http` call on a backend with no client of its own.
 std_http: if (http_mod.std_available) ?StdHttp else void = if (http_mod.std_available) null else {},
 /// What `BuildContext.new` hands out when the arena is out of memory.
@@ -101,6 +113,15 @@ fault_sentinel: [sentinel_size]u8 align(sentinel_align) = @splat(0),
 
 pub const sentinel_size = 256;
 pub const sentinel_align = 16;
+
+pub const Popup = struct {
+    element: *@import("widget.zig").Element,
+    position: @import("geometry.zig").PhysicalOffset = .zero,
+    anchor_id: ?[]const u8 = null,
+    scale: f32,
+    dismiss: *const fn (*anyopaque) void,
+    ctx: *anyopaque,
+};
 
 const StdHttp = struct {
     inner: std.http.Client,
@@ -127,6 +148,7 @@ pub fn deinit(self: *BuildOwner) void {
         if (self.std_http) |*h| h.inner.deinit();
     }
     self.scheduler.deinit(self.gpa);
+    self.gpa.free(self.announcement.message);
     if (self.default_heading_font) |*f| f.deinit(self.gpa);
     if (self.default_body_font) |*f| f.deinit(self.gpa);
     if (self.default_body_bold_font) |*f| f.deinit(self.gpa);
@@ -138,6 +160,7 @@ pub fn deinit(self: *BuildOwner) void {
     self.views.deinit(self.gpa);
     self.dirty.deinit(self.gpa);
     self.media_dependents.deinit(self.gpa);
+    self.clipboard_text.deinit(self.gpa);
 }
 
 /// Return the active view, or null if no view has been opened on this owner.
@@ -194,6 +217,7 @@ pub fn forgetPointer(self: *BuildOwner, el: *Element) void {
 /// `forgetPointer`, and exists for the same reason: a stale pointer in the focus
 /// order would be dereferenced by the next key.
 pub fn forgetFocus(self: *BuildOwner, h: *@import("focus.zig").FocusHandlers) void {
+    if (self.clipboard_target == h) self.clipboard_target = null;
     if (self.focus) |f| f.forget(h);
 }
 

@@ -39,12 +39,14 @@ pub const NavigationScaffold = struct {
         navigation_width: f32 = 224,
         app_bar_height: f32 = 56,
         drawer_open: bool = false,
+        was_compact: ?bool = null,
 
         pub fn initState(s: *State, config: *const NavigationScaffold) !void {
             s.configure(config);
         }
 
         pub fn didUpdateWidget(s: *State, config: *const NavigationScaffold) !void {
+            if (s.body.build != config.body.build or s.body.ctx != config.body.ctx) s.was_compact = null;
             s.configure(config);
             // Route changes normally update the shell. Do not carry an open
             // modal drawer onto the destination page.
@@ -66,6 +68,7 @@ pub const NavigationScaffold = struct {
 
         fn open(ctx: *anyopaque) void {
             const s: *State = @ptrCast(@alignCast(ctx));
+            if (s.base.element.owner.focus) |focus| _ = focus.focusById("navigation-menu");
             phantom.setState(s, struct {
                 fn mutate(state: *State) void {
                     state.drawer_open = true;
@@ -82,14 +85,63 @@ pub const NavigationScaffold = struct {
             }.mutate);
         }
 
+        fn navigationKey(ctx: *anyopaque, event: phantom.input.KeyEvent) bool {
+            const s: *State = @ptrCast(@alignCast(ctx));
+            const focus = s.base.element.owner.focus orelse return false;
+            if (!event.mods.none()) return false;
+            switch (event.keysym) {
+                .up => focus.focusPrev(),
+                .down => focus.focusNext(),
+                .home => focus.focusEdge(false),
+                .end => focus.focusEdge(true),
+                else => return false,
+            }
+            return true;
+        }
+
         pub fn build(s: *State, b: *BuildContext) anyerror!Widget {
             const media = phantom.MediaQuery.of(b);
             const width = media.size.width;
-            const body = s.body.call(b);
-            const navigation = s.navigation.call(b);
+            const compact = width < s.breakpoint;
+            if (s.was_compact) |previous| {
+                if (previous != compact) s.restoreBodyFocusOnResize();
+            }
+            s.was_compact = compact;
+            const body = b.new(phantom.Focus{
+                .programmatic_only = true,
+                .semantics = .{ .role = .main, .name = "Main content" },
+                .child = s.body.call(b),
+            }).widget();
+            const navigation = b.new(phantom.Focus{
+                .programmatic_only = true,
+                .semantics = .{ .role = .navigation, .name = "Primary navigation" },
+                .child = s.navigation.call(b),
+            }).widget();
             const title = s.title.call(b);
-            if (width >= s.breakpoint) return s.buildWide(b, body, navigation, media.view_padding);
+            if (!compact) {
+                s.drawer_open = false;
+                return s.buildWide(b, body, navigation, media.view_padding);
+            }
             return s.buildCompact(b, width, body, navigation, title, media.view_padding);
+        }
+
+        fn restoreBodyFocusOnResize(s: *State) void {
+            const focus = s.base.element.owner.focus orelse return;
+            if (focus.requested_focus.text != null) return;
+            const current = focus.current orelse return;
+            const id = current.id orelse return;
+            var ancestor = current.element;
+            var in_body = false;
+            while (ancestor) |element| : (ancestor = element.parent) {
+                if (element == s.base.element) {
+                    if (in_body) focus.requestFocusById(s.base.gpa(), id) catch
+                        s.base.sink().report(.oom, "could not preserve body focus on resize");
+                    return;
+                }
+                const render = element.render_object orelse continue;
+                const semantics = render.semantics orelse continue;
+                if (semantics.role == .main) in_body = true;
+            }
         }
 
         fn buildWide(s: *State, b: *BuildContext, body: Widget, navigation: Widget, safe: phantom.LogicalEdgeInsets) Widget {
@@ -124,6 +176,7 @@ pub const NavigationScaffold = struct {
                 .on_tap = open,
                 .ctx = s,
                 .id = "navigation-menu",
+                .tooltip = "Open navigation",
                 .child = menu_icon.widget(),
             });
             const bar = b.new(phantom.SizedBox{
@@ -156,15 +209,6 @@ pub const NavigationScaffold = struct {
                     }).widget(),
                 })).widget(),
             }) }));
-            if (!s.drawer_open) return base.widget();
-
-            const scrim = b.new(phantom.GestureDetector{
-                .on_tap = close,
-                .ctx = s,
-                .child = b.new(phantom.ColoredBox{
-                    .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.58 },
-                }).widget(),
-            });
             const drawer_width = @max(0, @min(s.navigation_width, viewport_width - 48));
             const drawer = b.new(phantom.SizedBox{
                 .width = drawer_width,
@@ -175,18 +219,22 @@ pub const NavigationScaffold = struct {
             });
             return b.new(phantom.Stack{ .children = b.newSlice(Widget, &.{
                 base.widget(),
-                b.new(phantom.Positioned{
-                    .top = 0,
-                    .right = 0,
-                    .bottom = 0,
-                    .left = 0,
-                    .child = scrim.widget(),
-                }).widget(),
+                @import("dialog.zig").animatedScrim(b, s.drawer_open, 0.58, close, s),
                 b.new(phantom.Positioned{
                     .top = 0,
                     .bottom = 0,
                     .left = 0,
-                    .child = drawer.widget(),
+                    .child = b.new(@import("overlay_transition.zig").OverlayTransition{
+                        .from = .{ .x = -24, .y = 0 },
+                        .child = if (s.drawer_open) b.new(phantom.Focus{
+                            .modal = true,
+                            .on_key = navigationKey,
+                            .on_escape = close,
+                            .ctx = s,
+                            .semantics = .{ .role = .dialog, .name = "Navigation" },
+                            .child = drawer.widget(),
+                        }).widget() else null,
+                    }).widget(),
                 }).widget(),
             }) }).widget();
         }
@@ -234,16 +282,20 @@ test "compact NavigationScaffold opens from the app bar and closes from the scri
     defer h.deinit();
     h.viewport = media.size;
     try h.pump();
+    try h.collectFocus();
 
     const state = try h.stateOf(phantom.testing.find.byType(NavigationScaffold), NavigationScaffold.State);
     try std.testing.expect(!state.drawer_open);
     h.tapAt(.{ .x = 24, .y = 24 });
     try std.testing.expect(state.drawer_open);
     try h.pump();
-    try h.expect(phantom.testing.find.byType(phantom.Stack), .found);
+    try h.collectFocus();
+    try std.testing.expect(h.focus.active_modal != null);
 
     h.tapAt(.{ .x = 320, .y = 100 });
     try std.testing.expect(!state.drawer_open);
     try h.pump();
+    try h.collectFocus();
+    try std.testing.expectEqualStrings("navigation-menu", h.focus.focusedId().?);
     try h.expectNoFaults();
 }

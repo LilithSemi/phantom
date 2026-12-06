@@ -44,12 +44,14 @@ pub const TextRun = struct {
     /// italic, so a real italic face is never slanted twice.
     italic: bool = false,
     underline: bool = false,
+    accessibility_hidden: bool = false,
 };
 
 pub const ScrollRegion = struct {
     viewport: geom.PhysicalRect,
     offset: geom.PhysicalOffset,
     content: geom.PhysicalSize,
+    scrollbar: ?struct { thumb: geom.Color, track: geom.Color } = null,
     /// The handlers of the render object that scrolls this region. A backend
     /// that scrolls by itself uses them to send the new offset back.
     handlers: ?*pointer.PointerHandlers = null,
@@ -58,6 +60,9 @@ pub const ScrollRegion = struct {
     /// when this changed since its last frame, and keeps the host's own
     /// offset when it did not.
     moved: u32 = 0,
+    inert: bool = false,
+    /// Whether the host may adjust the scroll offset when the painted subtree changes.
+    host_scroll_anchor: bool = true,
 };
 
 /// A rounded rectangle that bounds everything drawn until the matching
@@ -71,6 +76,8 @@ pub const ScrollRegion = struct {
 pub const ClipRegion = struct {
     rect: geom.PhysicalRect,
     radius: f32 = 0,
+    /// The browser lets pointer events reach the content behind this clip.
+    pointer_transparent: bool = false,
 };
 
 pub const ImagePrimitive = struct {
@@ -300,12 +307,17 @@ pub const Snapshot = struct {
 
 pub const DisplayList = struct {
     primitives: std.ArrayList(Primitive) = .empty,
+    /// Borrowed accessibility snapshot for the frame.
+    semantics: []const @import("semantics.zig").Node = &.{},
+    announcement: ?@import("semantics.zig").Announcement = null,
 
     pub fn deinit(self: *DisplayList, gpa: std.mem.Allocator) void {
         self.primitives.deinit(gpa);
     }
     pub fn clear(self: *DisplayList) void {
         self.primitives.clearRetainingCapacity();
+        self.semantics = &.{};
+        self.announcement = null;
     }
     pub fn append(self: *DisplayList, gpa: std.mem.Allocator, p: Primitive) !void {
         try self.primitives.append(gpa, p);

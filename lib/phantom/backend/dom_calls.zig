@@ -459,6 +459,11 @@ const Patch = struct {
     fn finish(self: *Patch, reset_scroll: bool) void {
         const m = self.mem orelse return;
         for (self.steps[0..m.count]) |step| {
+            // A visible exit keeps the last scroll position even when the route changes.
+            if (step.new.inert) {
+                if (step.old == null) self.ops.writeScrollOffset(step.outer, step.new.offset);
+                continue;
+            }
             var shown: ?geometry.PhysicalOffset = null;
             if (step.old) |old| {
                 if (step.new.handlers != null and old.moved != step.new.moved) {
@@ -775,9 +780,23 @@ const Walk = struct {
         if (div and findAttr(node.attrs, "data-phantom-scroll") == null) {
             self.ops.removeAttribute(h.handle, "data-phantom-scroll");
         }
+        if (findAttr(node.attrs, "data-phantom-semantic-id") != null) {
+            // A server may have rendered a different state for the same
+            // control. Remove server attributes absent from the live tree.
+            for ([_][]const u8{
+                "role",     "aria-label", "aria-describedby",   "aria-invalid",          "aria-checked", "aria-current",
+                "disabled", "tabindex",   "data-phantom-value", "data-phantom-activate",
+            }) |name| {
+                if (findAttr(node.attrs, name) == null) self.ops.removeAttribute(h.handle, name);
+            }
+        }
         // A box at the place of a server text div must lose the text.
         const leaf_div = div and node.children.len == 0;
-        if (node.text.len > 0 or leaf_div) self.ops.setTextContent(h.handle, node.text);
+        if (node.text.len > 0 or leaf_div or std.mem.eql(u8, node.tag, "textarea") or
+            findAttr(node.attrs, "aria-live") != null)
+        {
+            self.ops.setTextContent(h.handle, node.text);
+        }
         for (node.children, h.children) |child, *ch| self.restyle(child, ch, depth + 1);
     }
 
@@ -1454,9 +1473,9 @@ test "dom_calls: push_scroll creates outer+inner divs and adjusts child coords" 
     } });
     try list.append(gpa, .{ .pop_scroll = {} });
     try render(gpa, rec.ops(), list, .{ .width = 300, .height = 200 }, geometry.Color.rgb(0, 0, 0), null, null, null, false);
-    // Outer div has overflow:scroll and the viewport position/size.
-    try std.testing.expect(contains(rec.log.items, "overflow:scroll"));
-    try std.testing.expect(contains(rec.log.items, "left:0.625rem;top:1.25rem;width:6.25rem;height:3.125rem;overflow:scroll"));
+    // Outer div has overflow-x:hidden;overflow-y:scroll and the viewport position/size.
+    try std.testing.expect(contains(rec.log.items, "overflow-x:hidden;overflow-y:scroll"));
+    try std.testing.expect(contains(rec.log.items, "left:0.625rem;top:1.25rem;width:6.25rem;height:3.125rem;overflow-x:hidden;overflow-y:scroll"));
     // Inner div has position:relative and the content size.
     try std.testing.expect(contains(rec.log.items, "position:relative;width:6.25rem;height:18.75rem"));
     // The rrect is appended to the inner div with adjusted coords: left=0 (10-10), top=100 (120-20).
@@ -2115,7 +2134,7 @@ test "dom_calls: a host with no scroll offset hooks still renders a scroll regio
     try render(gpa, ops, list, .{ .width = 200, .height = 100 }, geometry.Color.rgb(0, 0, 0), null, &mem, null, false);
 
     // The region still builds normally.
-    try std.testing.expect(contains(rec.log.items, "overflow:scroll"));
+    try std.testing.expect(contains(rec.log.items, "overflow-x:hidden;overflow-y:scroll"));
     // Neither hook exists, so neither is ever called.
     try std.testing.expect(!contains(rec.log.items, "readScrollOffset("));
     try std.testing.expect(!contains(rec.log.items, "writeScrollOffset("));

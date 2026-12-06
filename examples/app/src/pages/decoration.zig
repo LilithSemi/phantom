@@ -34,7 +34,7 @@ fn decorated(
 
 fn boxes(b: *phantom.BuildContext) phantom.Widget {
     const c = phantom.Theme.of(b).colors;
-    return gallery.spacedRow(b, 16, .center, &.{
+    return gallery.wrappedRow(b, 16, .center, &.{
         decorated(b, "colour", c.bg_medium, 0, null),
         decorated(b, "radius 16", c.bg_medium, 16, null),
         decorated(b, "border", null, 0, c.blue),
@@ -49,7 +49,7 @@ fn clips(b: *phantom.BuildContext) phantom.Widget {
         const image = b.new(phantom.Image{ .bytes = wallpaper_png, .width = 180, .height = 120 });
         out.* = b.new(phantom.ClipRRect{ .radius = radius, .child = image.widget() }).widget();
     }
-    return gallery.spacedRow(b, 16, .center, &images);
+    return gallery.wrappedRow(b, 16, .center, &images);
 }
 
 fn swatches(b: *phantom.BuildContext) phantom.Widget {
@@ -82,12 +82,7 @@ fn swatches(b: *phantom.BuildContext) phantom.Widget {
             gallery.text(b, n.name, .{ .size = 14, .color = c.fg_muted }),
         });
     }
-    // Two rows, so the swatches fit a narrow window.
-    const half = named.len / 2 + 1;
-    return gallery.spacedColumn(b, 16, &.{
-        gallery.spacedRow(b, 12, .center, tiles[0..half]),
-        gallery.spacedRow(b, 12, .center, tiles[half..]),
-    });
+    return gallery.wrappedRow(b, 12, .center, &tiles);
 }
 
 /// The darkest swatches vanish on the page background, so each gets an outline.

@@ -5,6 +5,7 @@ const dir = process.env.PHANTOM_SERVE_DIR;
 if (!dir) { process.stderr.write('PHANTOM_SERVE_DIR not set\n'); process.exit(1); }
 const root = path.resolve(dir);
 const host = process.env.PHANTOM_SERVE_HOST || '0.0.0.0';
+const port = Number(process.env.PHANTOM_SERVE_PORT ?? 8080);
 const assets = ['.html', '.js', '.mjs', '.map', '.wasm', '.css', '.json', '.txt', '.xml', '.svg', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.otf', '.ttf', '.woff', '.woff2'];
 function mime(p) {
   const e = path.extname(p).toLowerCase();
@@ -36,6 +37,6 @@ http.createServer(function(req, res) {
     });
   }
   send(0);
-}).listen(8080, host, function() {
-  process.stdout.write('phantom serve: http://localhost:8080 serving ' + dir + '\n');
+}).listen(port, host, function() {
+  process.stdout.write('phantom serve: http://localhost:' + this.address().port + ' serving ' + dir + '\n');
 });

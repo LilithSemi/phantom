@@ -33,10 +33,12 @@ const mono = @import("../text/mono.zig");
 const grapheme = @import("../text/grapheme.zig");
 const theme_mod = @import("../theme.zig");
 const testing = @import("../testing.zig");
+const pointer = @import("../pointer.zig");
 
 /// Half of one blink cycle, in nanoseconds. The caret shows for this long and
 /// hides for the same again.
 pub const default_blink_period: Ticker.Nanos = 500_000_000;
+const drag_scroll_interval: Ticker.Nanos = 75_000_000;
 
 // ---------------------------------------------------------------------------
 // Character counting
@@ -50,6 +52,19 @@ fn characterCount(s: []const u8) usize {
         if (b & 0xC0 != 0x80) n += 1;
     }
     return n;
+}
+
+fn boundaryAt(text: []const u8, byte: usize) usize {
+    if (byte >= text.len) return text.len;
+    const before = grapheme.previousBoundary(text, byte);
+    return if (grapheme.nextBoundary(text, before) == byte) byte else before;
+}
+
+fn wordClass(text: []const u8, at: usize) enum { space, word, punctuation } {
+    const cp = grapheme.decodeAt(text, at).cp;
+    if (cp <= 127 and std.ascii.isWhitespace(@intCast(cp))) return .space;
+    if (cp >= 128 or cp == '_' or std.ascii.isAlphanumeric(@intCast(cp))) return .word;
+    return .punctuation;
 }
 
 // ---------------------------------------------------------------------------
@@ -106,6 +121,133 @@ const RenderCaretText = struct {
     /// The constraints of the last layout, so `refresh` can lay out again
     /// between frames.
     last_constraints: ?layout.BoxConstraints = null,
+    selection: ?input.TextRange = null,
+    selection_color: geom.Color = undefined,
+    pointer_handlers: pointer.PointerHandlers = undefined,
+    element: *Element = undefined,
+    state: *TextField.State = undefined,
+
+    fn xAt(self: *const RenderCaretText, line: text_layout.Line, byte: usize) f32 {
+        const index = characterCount(self.text[line.start..std.math.clamp(byte, line.start, line.end)]);
+        return if (index < line.glyphs.len) line.glyphs[index].x else line.width;
+    }
+
+    fn positionAt(self: *const RenderCaretText, point: geom.PhysicalOffset, word_hit: bool) usize {
+        const paragraph = self.para orelse return 0;
+        const row = @floor((point.y - self.base.origin.y) / @max(1, self.line_height));
+        const row_index: usize = @intFromFloat(@max(0, @as(f32, @floatFromInt(self.first_line)) + row));
+        const index = std.math.clamp(row_index, self.first_line, @min(paragraph.lines.len, self.first_line + self.visible_lines) - 1);
+        const x = point.x - self.base.origin.x + self.scroll;
+        const at = self.byteAt(index, x);
+        const line = paragraph.lines[index];
+        // A click in the right half of a glyph puts the caret after it, but a
+        // double-click should select the word under the glyph itself.
+        const hit = if (word_hit and at > line.start and x < self.xAt(line, at))
+            grapheme.previousBoundary(self.text, at)
+        else
+            at;
+        return boundaryAt(self.state.buf.items, hit);
+    }
+
+    fn focusField(self: *RenderCaretText) bool {
+        if (!self.state.enabled) return false;
+        const manager = self.element.owner.focus orelse return false;
+        var parent = self.element.parent;
+        while (parent) |el| : (parent = el.parent) {
+            const handler = (el.render_object orelse continue).focus orelse continue;
+            return manager.focusNode(handler);
+        }
+        return false;
+    }
+
+    fn viewPoint(self: *const RenderCaretText, point: geom.PhysicalOffset) geom.PhysicalOffset {
+        var visible = point;
+        var parent = self.element.parent;
+        while (parent) |el| : (parent = el.parent) {
+            const ro = el.render_object orelse continue;
+            if (ro.scroll_offset) |scroll| {
+                visible.x -= scroll.x;
+                visible.y -= scroll.y;
+            }
+        }
+        return visible;
+    }
+
+    fn contextMenu(ctx: *anyopaque, point: geom.PhysicalOffset) bool {
+        const self: *RenderCaretText = @ptrCast(@alignCast(ctx));
+        if (!self.focusField()) return false;
+        const s = self.state;
+        s.finishComposition();
+        const at = self.positionAt(point, false);
+        const range = s.selection();
+        if (range == null or at < range.?.start or at > range.?.end) s.moveTo(at, false);
+        s.openMenu(self.viewPoint(point));
+        return true;
+    }
+
+    fn pointerDown(ctx: *anyopaque, ev: pointer.PointerEvent) void {
+        const self: *RenderCaretText = @ptrCast(@alignCast(ctx));
+        const s = self.state;
+        if (!self.focusField()) return;
+
+        s.finishComposition();
+        const now = s.base.scheduler().now;
+        const double = if (s.last_click) |click|
+            now - click.time <= 400_000_000 and @abs(click.position.x - ev.position.x) <= 5 and @abs(click.position.y - ev.position.y) <= 5
+        else
+            false;
+        s.last_click = if (double) null else .{ .position = ev.position, .time = now };
+        s.drag = .{ .start = ev.position, .point = ev.position };
+        const at = self.positionAt(ev.position, double and !s.obscure);
+        s.anchor = at;
+        s.caret = at;
+        if (double and !s.obscure and s.buf.items.len != 0) s.selectWord(at);
+        s.afterMove();
+    }
+
+    fn pointerMove(ctx: *anyopaque, ev: pointer.PointerEvent) void {
+        const self: *RenderCaretText = @ptrCast(@alignCast(ctx));
+        const s = self.state;
+        const drag = if (s.drag) |*active| active else return;
+        if (!s.enabled) return;
+        if (!drag.moved and @abs(drag.start.x - ev.position.x) < 2 and @abs(drag.start.y - ev.position.y) < 2) return;
+        drag.moved = true;
+        drag.point = ev.position;
+        if (self.dragDirection(ev.position) == 0) drag.next_scroll = null;
+        s.last_click = null;
+        const at = self.positionAt(ev.position, false);
+        if (s.caret == at) return;
+        s.caret = at;
+        s.afterMove();
+    }
+
+    fn pointerUp(ctx: *anyopaque, ev: pointer.PointerEvent) void {
+        const self: *RenderCaretText = @ptrCast(@alignCast(ctx));
+        if (self.dragDirection(ev.position) == 0 or !(self.state.drag orelse return).moved) pointerMove(ctx, ev);
+        pointerCancel(ctx);
+    }
+
+    fn pointerCancel(ctx: *anyopaque) void {
+        const self: *RenderCaretText = @ptrCast(@alignCast(ctx));
+        self.state.drag = null;
+    }
+
+    fn dragDirection(self: *const RenderCaretText, point: geom.PhysicalOffset) i8 {
+        if (self.max_lines <= 1) return 0;
+        if (point.y < self.base.origin.y) return -1;
+        if (point.y >= self.base.origin.y + self.base.size.height) return 1;
+        return 0;
+    }
+
+    fn scrollDrag(self: *const RenderCaretText, point: geom.PhysicalOffset, direction: i8) usize {
+        const paragraph = self.para orelse return self.state.caret;
+        const last = self.first_line + self.visible_lines;
+        const line = if (direction < 0)
+            (if (self.first_line > 0) self.first_line - 1 else return 0)
+        else
+            (if (last < paragraph.lines.len) last else return self.state.buf.items.len);
+        return boundaryAt(self.state.buf.items, self.byteAt(line, point.x - self.base.origin.x + self.scroll));
+    }
 
     fn dropLayout(self: *RenderCaretText) void {
         if (self.para) |*p| {
@@ -244,8 +386,7 @@ const RenderCaretText = struct {
         const caret = @min(self.caret, self.text.len);
         self.caret_line = self.lineOf(caret);
         const cl = p.lines[self.caret_line];
-        const index = characterCount(self.text[cl.start..@max(cl.start, @min(caret, cl.end))]);
-        self.caret_x = if (index >= cl.glyphs.len) cl.width else cl.glyphs[index].x;
+        self.caret_x = self.xAt(cl, caret);
 
         const count: u16 = @intCast(@min(p.lines.len, std.math.maxInt(u16)));
         const shown = std.math.clamp(count, self.min_lines, self.max_lines);
@@ -318,6 +459,24 @@ const RenderCaretText = struct {
         const self: *RenderCaretText = @fieldParentPtr("base", base);
         const p = self.para orelse return;
         const last = @min(self.first_line + self.visible_lines, p.lines.len);
+        if (self.selection) |range| {
+            for (p.lines[self.first_line..last], 0..) |line, row| {
+                const newline_selected = line.end < self.text.len and self.text[line.end] == '\n' and
+                    range.start <= line.end and range.end > line.end;
+                if (!newline_selected and (range.start >= line.end or range.end <= line.start)) continue;
+                const left = @max(0, self.xAt(line, range.start) - self.scroll);
+                const trailing = if (newline_selected) @max(self.physical_caret_width, self.line_height / 4) else 0;
+                const right = @min(base.size.width, self.xAt(line, range.end) - self.scroll + trailing);
+                if (right <= left) continue;
+                const y = @as(f32, @floatFromInt(row)) * self.line_height;
+                try cv.fillRRect(.{
+                    .x = offset.x + left,
+                    .y = offset.y + y,
+                    .width = right - left,
+                    .height = @min(self.line_height, @max(0, base.size.height - y)),
+                }, 0, self.selection_color);
+            }
+        }
         // The caret goes down first so a glyph under a block caret still reads.
         if (self.caret_visible and self.caret_line >= self.first_line and self.caret_line < last) {
             const row: f32 = @floatFromInt(self.caret_line - self.first_line);
@@ -328,6 +487,8 @@ const RenderCaretText = struct {
                 .height = self.line_height,
             }, 0, self.caret_color);
         }
+        const clipped = self.scroll > 0 or p.width > base.size.width;
+        if (clipped) try cv.pushClip(.{ .rect = geom.PhysicalRect.fromOriginSize(offset, base.size), .radius = 0 });
         for (p.lines[self.first_line..last], 0..) |l, k| {
             if (l.start == l.end) continue;
             try cv.drawText(.{
@@ -343,6 +504,7 @@ const RenderCaretText = struct {
                 .ascent = l.ascent,
             });
         }
+        if (clipped) try cv.popClip();
         if (self.placeholder_line) |l| {
             if (self.placeholder_glyphs == 0) return;
             try cv.drawText(.{
@@ -386,6 +548,10 @@ const CaretText = struct {
     lines_ctx: *anyopaque,
     /// Where the State keeps a pointer to the render object.
     slot: *?*RenderCaretText,
+    state: *TextField.State,
+    selection: ?input.TextRange,
+    selection_color: geom.Color,
+    menu: ?Widget,
 
     const vtable = Widget.VTable{ .mount = mount, .update = update };
 
@@ -426,6 +592,7 @@ const CaretText = struct {
             .lines_ctx = self.lines_ctx,
         };
         const el = try gpa.create(Element);
+        errdefer gpa.destroy(el);
         el.* = .{
             .owner = bctx.owner,
             .parent = parent,
@@ -434,14 +601,29 @@ const CaretText = struct {
             .render_object = &ro.base,
             .depth = phantom.widget.depthOf(parent),
         };
+        ro.element = el;
+        ro.state = self.state;
+        ro.selection = self.selection;
+        ro.selection_color = self.selection_color;
+        ro.pointer_handlers = .{
+            .ctx = ro,
+            .captures_drag = true,
+            .on_down = RenderCaretText.pointerDown,
+            .on_move = RenderCaretText.pointerMove,
+            .on_up = RenderCaretText.pointerUp,
+            .on_cancel = RenderCaretText.pointerCancel,
+            .on_context_menu = RenderCaretText.contextMenu,
+        };
+        ro.base.pointer = &ro.pointer_handlers;
+        try self.updateMenu(el, ro, bctx);
         self.slot.* = ro;
         return el;
     }
 
     fn update(ptr: *const anyopaque, el: *Element, bctx: *BuildContext) anyerror!void {
-        _ = bctx;
         const self: *const CaretText = @ptrCast(@alignCast(ptr));
         const ro: *RenderCaretText = @fieldParentPtr("base", el.render_object.?);
+        try self.updateMenu(el, ro, bctx);
         // Duplicate before freeing, so a failed allocation leaves the old string
         // in place rather than a dangling one.
         const owned = try ro.gpa.dupe(u8, self.text);
@@ -453,6 +635,8 @@ const CaretText = struct {
         ro.placeholder = owned_placeholder;
         ro.caret = @min(self.caret, owned.len);
         ro.caret_visible = self.caret_visible;
+        ro.selection = self.selection;
+        ro.selection_color = self.selection_color;
         ro.font = self.font;
         ro.size = self.size;
         ro.color = self.color;
@@ -465,6 +649,19 @@ const CaretText = struct {
         ro.lines_ctx = self.lines_ctx;
         self.slot.* = ro;
         ro.dropLayout();
+    }
+
+    fn updateMenu(self: *const CaretText, el: *Element, ro: *RenderCaretText, bctx: *BuildContext) !void {
+        el.child = try el.updateChild(el.child, self.menu, bctx);
+        if (el.child) |menu| {
+            el.owner.popup = .{
+                .element = menu,
+                .position = self.state.menu_position.?,
+                .scale = if (ro.last_constraints) |constraints| constraints.scale else 1,
+                .dismiss = TextField.State.dismissMenu,
+                .ctx = self.state,
+            };
+        }
     }
 };
 
@@ -495,9 +692,13 @@ pub const TextFieldController = struct {
     /// fire, because the caller already knows what it set.
     pub fn setText(self: *TextFieldController, new_text: []const u8) error{OutOfMemory}!void {
         const s = self.state orelse return;
-        s.buf.clearRetainingCapacity();
-        try s.buf.appendSlice(s.base.gpa(), new_text);
+        try s.buf.ensureTotalCapacity(s.base.gpa(), new_text.len);
+        s.buf.replaceRangeAssumeCapacity(0, s.buf.items.len, new_text);
         s.caret = s.buf.items.len;
+        s.anchor = null;
+        s.finishComposition();
+        s.undo.clear(s.base.gpa());
+        s.redo.clear(s.base.gpa());
         s.afterMove();
     }
 
@@ -505,10 +706,7 @@ pub const TextFieldController = struct {
     /// is inside a cluster. Past the end is the end.
     pub fn setCaret(self: *TextFieldController, at: usize) void {
         const s = self.state orelse return;
-        const items = s.buf.items;
-        const end = @min(at, items.len);
-        const before = grapheme.previousBoundary(items, end);
-        s.caret = if (grapheme.nextBoundary(items, before) == end) end else before;
+        s.moveTo(boundaryAt(s.buf.items, at), false);
         s.afterMove();
     }
 
@@ -517,8 +715,15 @@ pub const TextFieldController = struct {
     pub fn insert(self: *TextFieldController, new_text: []const u8) error{OutOfMemory}!void {
         const s = self.state orelse return;
         if (new_text.len == 0) return;
-        try s.insertText(new_text);
+        s.finishComposition();
+        try s.insertText(new_text, true);
         s.afterEdit();
+    }
+
+    /// Open the standard editing menu at the current caret.
+    pub fn openEditingMenu(self: *TextFieldController) void {
+        const s = self.state orelse return;
+        if (s.enabled) _ = s.openMenuAtCaret();
     }
 
     /// How many lines the field shows, from the last layout. That is the value
@@ -549,6 +754,9 @@ pub const TextFieldController = struct {
 };
 
 pub const TextField = struct {
+    enabled: bool = true,
+    /// Add a themed surface, padding, border, and focus outline.
+    outlined: bool = false,
     /// The text the field starts with. It is copied on mount and the field owns
     /// its text from then on, so a later rebuild does not overwrite what the user
     /// typed.
@@ -594,6 +802,15 @@ pub const TextField = struct {
     min_lines: u16 = 1,
     /// Drawn in the theme's muted colour while the text is empty.
     placeholder: ?[]const u8 = null,
+    /// A persistent label above the editable text.
+    label: []const u8 = "",
+    /// Tell assistive technology a value is required. The caller validates it.
+    required: bool = false,
+    /// Guidance beneath the editable text, replaced by error_text when set.
+    helper_text: []const u8 = "",
+    /// A validation message beneath the field. An outlined field also uses the
+    /// validation color for its border while this message is present.
+    error_text: []const u8 = "",
     /// Called with `ctx` when the number of shown lines changes, so a parent
     /// can give the field more room on the next frame.
     on_lines_change: ?*const fn (ctx: *anyopaque, lines: u16) void = null,
@@ -603,15 +820,55 @@ pub const TextField = struct {
     }
 
     pub const State = struct {
+        const Snapshot = struct {
+            text: std.ArrayList(u8),
+            caret: usize,
+            anchor: ?usize,
+        };
+
+        const History = struct {
+            entries: [32]Snapshot = undefined,
+            len: usize = 0,
+
+            fn push(h: *History, gpa: std.mem.Allocator, entry: Snapshot) void {
+                if (h.len == h.entries.len) {
+                    h.entries[0].text.deinit(gpa);
+                    std.mem.copyForwards(Snapshot, h.entries[0 .. h.len - 1], h.entries[1..h.len]);
+                    h.len -= 1;
+                }
+                h.entries[h.len] = entry;
+                h.len += 1;
+            }
+
+            fn clear(h: *History, gpa: std.mem.Allocator) void {
+                for (h.entries[0..h.len]) |*entry| entry.text.deinit(gpa);
+                h.len = 0;
+            }
+        };
+
         base: phantom.StateBase = .{},
         /// The field's own text. Owned, so a `KeyEvent.text` slice that borrows
         /// decoder storage is copied in here and never held.
         buf: std.ArrayList(u8) = .empty,
         /// Caret position in bytes, always on a character boundary.
         caret: usize = 0,
+        anchor: ?usize = null,
+        menu_position: ?geom.PhysicalOffset = null,
+        paste_after_menu: bool = false,
+        drag: ?struct {
+            start: geom.PhysicalOffset,
+            point: geom.PhysicalOffset,
+            moved: bool = false,
+            next_scroll: ?Ticker.Nanos = null,
+        } = null,
+        last_click: ?struct { position: geom.PhysicalOffset, time: Ticker.Nanos } = null,
+        undo: History = .{},
+        redo: History = .{},
         /// UTF-8 byte range currently owned by an input method.
         composing: ?input.TextRange = null,
         focused: bool = false,
+        enabled: bool = true,
+        outlined: bool = false,
         /// The blink phase. The caret only draws when the field is focused AND
         /// this is on.
         caret_on: bool = true,
@@ -635,6 +892,10 @@ pub const TextField = struct {
         obscure: bool = false,
         /// Borrowed from the config. `CaretText` copies it.
         placeholder: ?[]const u8 = null,
+        feedback: []const u8 = "",
+        required: bool = false,
+        label_end: usize = 0,
+        helper_end: usize = 0,
         on_lines_change: ?*const fn (ctx: *anyopaque, lines: u16) void = null,
         /// The mounted render object, so line moves can ask it about lines.
         ro: ?*RenderCaretText = null,
@@ -647,6 +908,8 @@ pub const TextField = struct {
         focus_config: phantom.Focus = undefined,
 
         pub fn initState(s: *State, config: *const TextField) anyerror!void {
+            try s.takeFeedback(config);
+            errdefer s.base.gpa().free(s.feedback);
             s.takeStyle(config);
             try s.buf.appendSlice(s.base.gpa(), config.text);
             s.caret = s.buf.items.len;
@@ -661,6 +924,7 @@ pub const TextField = struct {
         pub fn didUpdateWidget(s: *State, config: *const TextField) anyerror!void {
             // The text is deliberately not taken again: the field owns it after
             // mount, and a parent rebuild must not undo what the user typed.
+            try s.takeFeedback(config);
             s.takeStyle(config);
             if (config.controller != s.controller) {
                 s.detach();
@@ -673,7 +937,11 @@ pub const TextField = struct {
             // Without this the scheduler keeps calling a freed State every frame.
             s.ticker.deinit();
             s.detach();
+            if (s.feedback.len != s.helper_end) s.base.element.owner.validation_revision +%= 1;
+            s.base.gpa().free(s.feedback);
             s.buf.deinit(s.base.gpa());
+            s.undo.clear(s.base.gpa());
+            s.redo.clear(s.base.gpa());
         }
 
         fn attach(s: *State, controller: ?*TextFieldController) void {
@@ -688,6 +956,17 @@ pub const TextField = struct {
         }
 
         fn takeStyle(s: *State, config: *const TextField) void {
+            if (!config.enabled) {
+                s.menu_position = null;
+                s.paste_after_menu = false;
+            }
+            if (config.obscure and !s.obscure) {
+                s.undo.clear(s.base.gpa());
+                s.redo.clear(s.base.gpa());
+            }
+            s.enabled = config.enabled;
+            s.required = config.required;
+            s.outlined = config.outlined;
             s.on_change = config.on_change;
             s.user_ctx = config.ctx;
             s.font = config.font;
@@ -706,6 +985,21 @@ pub const TextField = struct {
             s.on_lines_change = config.on_lines_change;
         }
 
+        fn takeFeedback(s: *State, config: *const TextField) !void {
+            if (std.mem.eql(u8, s.feedback[0..s.label_end], config.label) and
+                std.mem.eql(u8, s.feedback[s.label_end..s.helper_end], config.helper_text) and
+                std.mem.eql(u8, s.feedback[s.helper_end..], config.error_text)) return;
+            const gpa = s.base.gpa();
+            const feedback = try std.mem.concat(gpa, u8, &.{ config.label, config.helper_text, config.error_text });
+            if ((s.feedback.len != s.helper_end) != (config.error_text.len != 0)) {
+                s.base.element.owner.validation_revision +%= 1;
+            }
+            gpa.free(s.feedback);
+            s.feedback = feedback;
+            s.label_end = config.label.len;
+            s.helper_end = s.label_end + config.helper_text.len;
+        }
+
         /// The text as it stands. Borrowed and valid until the next edit.
         pub fn value(s: *const State) []const u8 {
             return s.buf.items;
@@ -719,14 +1013,17 @@ pub const TextField = struct {
                 @memset(masked, '*');
                 break :blk masked;
             } else s.buf.items;
+            const label = s.feedback[0..s.label_end];
+            const validation = s.feedback[s.helper_end..];
+            const detail = if (validation.len > 0) validation else s.feedback[s.label_end..s.helper_end];
             s.view = .{
                 .text = displayed,
                 .caret = s.caret,
-                .caret_visible = s.focused and s.caret_on,
+                .caret_visible = s.enabled and s.focused and s.caret_on,
                 .font = s.font orelse td.body_font,
                 .size = s.size orelse td.text_size,
-                .color = s.color orelse td.text_color,
-                .caret_color = s.caret_color orelse td.accent,
+                .color = if (s.enabled) s.color orelse td.text_color else td.colors.fg_muted,
+                .caret_color = s.caret_color orelse td.color(.focus),
                 .caret_width = s.caret_width,
                 .max_lines = max_lines,
                 .min_lines = @min(@max(1, s.min_lines), max_lines),
@@ -735,9 +1032,60 @@ pub const TextField = struct {
                 .lines_cb = State.onLines,
                 .lines_ctx = s,
                 .slot = &s.ro,
+                .state = s,
+                .selection = if (s.enabled and (s.focused or s.menu_position != null)) s.selection() else null,
+                .selection_color = phantom.Color.mix(td.color(.surface), td.color(.focus), 0.42),
+                .menu = if (s.enabled and s.menu_position != null) s.buildMenu(b) else null,
             };
+            const field = if (s.outlined) b.new(phantom.DecoratedBox{
+                .color = td.color(.surface),
+                .radius = td.controls.radius,
+                .border_color = if (!s.enabled) td.color(.disabled) else if (validation.len > 0) td.color(.validation_error) else if (s.focused) td.color(.focus) else td.color(.border),
+                .border_width = if (s.enabled and s.focused) td.controls.focus_width else 1,
+                .child = b.new(phantom.Padding{ .insets = .symmetric(12, 8), .child = s.view.widget() }).widget(),
+            }).widget() else s.view.widget();
+            var children: [3]Widget = undefined;
+            var count: usize = 0;
+            if (label.len > 0) {
+                children[count] = b.new(phantom.Text{
+                    .text = label,
+                    .font = td.body_bold_font,
+                    .size = td.typography.label,
+                    .wrap = true,
+                }).widget();
+                count += 1;
+            }
+            children[count] = field;
+            count += 1;
+            if (detail.len > 0) {
+                children[count] = b.new(phantom.Text{
+                    .text = detail,
+                    .size = td.typography.caption,
+                    .color = if (validation.len > 0) td.color(.validation_error) else td.colors.fg_muted,
+                    .wrap = true,
+                }).widget();
+                count += 1;
+            }
             s.focus_config = .{
-                .child = s.view.widget(),
+                .child = if (count == 1) field else b.new(phantom.Column(.{
+                    .main_size = .min,
+                    .gap = 6,
+                    .children = b.newSlice(Widget, children[0..count]),
+                })).widget(),
+                .enabled = s.enabled,
+                .semantics = .{
+                    .role = .text_field,
+                    .name = label,
+                    .description = if (validation.len == 0) detail else "",
+                    .error_message = validation,
+                    .required = s.required,
+                    .value = if (s.obscure) "" else s.buf.items,
+                    .disabled = !s.enabled,
+                    .multiline = max_lines > 1,
+                    .protected = s.obscure,
+                    .set_text = State.setAccessibleText,
+                    .context = s,
+                },
                 .accepts_text_input = true,
                 .autofocus = s.autofocus,
                 .on_key = State.onKey,
@@ -751,19 +1099,222 @@ pub const TextField = struct {
 
         // -- editing -------------------------------------------------------
 
-        fn backspace(s: *State) bool {
-            if (s.caret == 0) return false; // no edit, and no unsigned underflow
-            const start = grapheme.previousBoundary(s.buf.items, s.caret);
-            s.buf.replaceRangeAssumeCapacity(start, s.caret - start, &.{});
-            s.caret = start;
+        fn selection(s: *const State) ?input.TextRange {
+            const anchor = s.anchor orelse return null;
+            if (anchor == s.caret) return null;
+            return .{ .start = @min(anchor, s.caret), .end = @max(anchor, s.caret) };
+        }
+
+        fn moveTo(s: *State, at: usize, extend: bool) void {
+            s.anchor = if (extend) s.anchor orelse s.caret else null;
+            s.caret = at;
+        }
+
+        fn wordBoundary(s: *const State, forward: bool) usize {
+            const text = s.buf.items;
+            var at = s.caret;
+            if (forward) {
+                if (at == text.len) return at;
+                const kind = wordClass(text, at);
+                while (at < text.len and wordClass(text, at) == kind) at = grapheme.nextBoundary(text, at);
+                while (at < text.len and wordClass(text, at) == .space) at = grapheme.nextBoundary(text, at);
+            } else {
+                while (at > 0 and wordClass(text, grapheme.previousBoundary(text, at)) == .space) at = grapheme.previousBoundary(text, at);
+                if (at == 0) return at;
+                const kind = wordClass(text, grapheme.previousBoundary(text, at));
+                while (at > 0 and wordClass(text, grapheme.previousBoundary(text, at)) == kind) at = grapheme.previousBoundary(text, at);
+            }
+            return at;
+        }
+
+        fn selectWord(s: *State, at: usize) void {
+            const text = s.buf.items;
+            const hit = if (at == text.len) grapheme.previousBoundary(text, at) else at;
+            const kind = wordClass(text, hit);
+            var start = hit;
+            var end = grapheme.nextBoundary(text, hit);
+            while (start > 0) {
+                const previous = grapheme.previousBoundary(text, start);
+                if (wordClass(text, previous) != kind) break;
+                start = previous;
+            }
+            while (end < text.len and wordClass(text, end) == kind) end = grapheme.nextBoundary(text, end);
+            s.anchor = start;
+            s.caret = end;
+        }
+
+        fn remember(s: *State) error{OutOfMemory}!void {
+            if (s.obscure) return;
+            const gpa = s.base.gpa();
+            const copy = try s.buf.clone(gpa);
+            s.undo.push(gpa, .{ .text = copy, .caret = s.caret, .anchor = s.anchor });
+            s.redo.clear(gpa);
+        }
+
+        fn restore(s: *State, from: *History, to: *History) void {
+            if (from.len == 0) return;
+            to.push(s.base.gpa(), .{ .text = s.buf, .caret = s.caret, .anchor = s.anchor });
+            from.len -= 1;
+            const entry = from.entries[from.len];
+            s.buf = entry.text;
+            s.caret = entry.caret;
+            s.anchor = entry.anchor;
+            s.afterEdit();
+        }
+
+        fn replace(s: *State, range: input.TextRange, text: []const u8, record: bool) error{OutOfMemory}!void {
+            const removed = range.end - range.start;
+            if (removed == 0 and text.len == 0) return;
+            try s.buf.ensureUnusedCapacity(s.base.gpa(), text.len -| removed);
+            if (record) try s.remember();
+            s.buf.replaceRangeAssumeCapacity(range.start, removed, text);
+            s.caret = range.start + text.len;
+            s.anchor = null;
+        }
+
+        fn erase(s: *State, range: input.TextRange) void {
+            if (range.start == range.end) return;
+            s.replace(range, "", true) catch {
+                s.base.sink().report(.oom, "text field could not record deletion");
+                return;
+            };
+            s.afterEdit();
+        }
+
+        fn finishComposition(s: *State) void {
+            s.composing = null;
+        }
+
+        const MenuAction = enum { cut, copy, paste, select_all };
+
+        fn buildMenu(s: *State, b: *BuildContext) Widget {
+            const theme = phantom.Theme.of(b);
+            const can_copy = !s.obscure and s.selection() != null;
+            const owner = b.owner;
+            const items = b.newSlice(phantom.Menu.Item, &.{
+                .{ .label = "Cut", .enabled = can_copy },
+                .{ .label = "Copy", .enabled = can_copy },
+                .{ .label = "Paste", .enabled = owner.platform.read_clipboard != null or owner.clipboard_text.items.len != 0 },
+                .{ .label = "Select All", .enabled = s.buf.items.len != 0 },
+            });
+            const menu = b.new(phantom.Menu{
+                .label = "Text editing",
+                .items = items,
+                .on_select = selectMenuItem,
+                .on_dismiss = dismissMenu,
+                .ctx = s,
+            });
+            return b.new(phantom.SizedBox{
+                .width = 184,
+                .child = b.new(phantom.DecoratedBox{
+                    .color = theme.color(.surface),
+                    .border_color = theme.color(.border),
+                    .border_width = 1,
+                    .radius = theme.controls.radius,
+                    .child = b.new(phantom.Padding{ .insets = .all(8), .child = menu.widget() }).widget(),
+                }).widget(),
+            }).widget();
+        }
+
+        fn openMenuAtCaret(s: *State) bool {
+            const ro = s.syncedView() orelse return false;
+            const row: f32 = @floatFromInt(ro.caret_line -| ro.first_line);
+            s.openMenu(ro.viewPoint(ro.base.origin.add(.{
+                .x = ro.caret_x - ro.scroll,
+                .y = (row + 1) * ro.line_height,
+            })));
             return true;
         }
 
-        fn deleteForward(s: *State) bool {
-            if (s.caret >= s.buf.items.len) return false;
-            const end = grapheme.nextBoundary(s.buf.items, s.caret);
-            s.buf.replaceRangeAssumeCapacity(s.caret, end - s.caret, &.{});
-            return true;
+        fn openMenu(s: *State, position: geom.PhysicalOffset) void {
+            s.drag = null;
+            s.last_click = null;
+            s.menu_position = position;
+            s.afterMove();
+        }
+
+        fn dismissMenu(ctx: *anyopaque) void {
+            const s: *State = @ptrCast(@alignCast(ctx));
+            s.menu_position = null;
+            phantom.markNeedsBuild(s);
+        }
+
+        fn selectMenuItem(ctx: *anyopaque, index: usize) void {
+            const s: *State = @ptrCast(@alignCast(ctx));
+            dismissMenu(s);
+            switch (@as(MenuAction, @fromBackingInt(@intCast(index)))) {
+                .cut => s.copySelection(true),
+                .copy => s.copySelection(false),
+                .paste => s.paste_after_menu = true,
+                .select_all => s.selectAll(),
+            }
+        }
+
+        fn selectAll(s: *State) void {
+            s.anchor = 0;
+            s.caret = s.buf.items.len;
+            s.afterMove();
+        }
+
+        fn pasteResult(ctx: *anyopaque, text: ?[]const u8) void {
+            const owner: *phantom.BuildOwner = @ptrCast(@alignCast(ctx));
+            const target = owner.clipboard_target;
+            owner.clipboard_target = null;
+            owner.clipboard_read_pending = false;
+            const focus = owner.focus orelse return;
+            if (target == null or focus.current != target) return;
+            const bytes = text orelse owner.clipboard_text.items;
+            if (bytes.len != 0) _ = focus.dispatchTextInput(.{ .commit = bytes });
+        }
+
+        fn shortcut(s: *State, ev: input.KeyEvent) ?bool {
+            if (ev.keysym == input.Keysym.fromCodepoint('z') or ev.keysym == input.Keysym.fromCodepoint('Z')) {
+                if (ev.mods.shift) s.restore(&s.redo, &s.undo) else s.restore(&s.undo, &s.redo);
+                return true;
+            }
+            if (ev.mods.shift) return null;
+            if (ev.keysym == input.Keysym.fromCodepoint('a')) {
+                s.selectAll();
+                return true;
+            }
+            if (ev.keysym == input.Keysym.fromCodepoint('y')) {
+                s.restore(&s.redo, &s.undo);
+                return true;
+            }
+            const cut = ev.keysym == input.Keysym.fromCodepoint('x');
+            if (cut or ev.keysym == input.Keysym.fromCodepoint('c')) {
+                s.copySelection(cut);
+                return true;
+            }
+            if (ev.keysym != input.Keysym.fromCodepoint('v')) return null;
+            return s.requestPaste(false);
+        }
+
+        fn copySelection(s: *State, cut: bool) void {
+            if (s.obscure) return;
+            const owner = s.base.element.owner;
+            const range = s.selection() orelse return;
+            const text = s.buf.items[range.start..range.end];
+            owner.clipboard_text.ensureTotalCapacity(s.base.gpa(), text.len) catch {
+                s.base.sink().report(.oom, "text field could not copy selected text");
+                return;
+            };
+            owner.clipboard_text.clearRetainingCapacity();
+            owner.clipboard_text.appendSliceAssumeCapacity(text);
+            _ = owner.platform.writeClipboard(text);
+            if (cut) s.erase(range);
+        }
+
+        fn requestPaste(s: *State, from_menu: bool) bool {
+            const owner = s.base.element.owner;
+            if (!from_menu and owner.platform.clipboard_paste_event) return false;
+            if (owner.clipboard_read_pending) return true;
+            const focus = owner.focus orelse return false;
+            owner.clipboard_target = focus.current;
+            owner.clipboard_read_pending = true;
+            if (owner.platform.readClipboard(.{ .ctx = owner, .on_text = pasteResult })) return true;
+            pasteResult(owner, null);
+            return owner.clipboard_text.items.len != 0;
         }
 
         /// A caret that just moved must be visible, or the user cannot see where
@@ -812,15 +1363,14 @@ pub const TextField = struct {
 
         /// Puts `typed` in at the caret. A one line field turns each line break
         /// into a space. A field of many lines turns "\r\n" and "\r" into "\n".
-        fn insertText(s: *State, typed: []const u8) error{OutOfMemory}!void {
+        fn insertText(s: *State, typed: []const u8, record: bool) error{OutOfMemory}!void {
             const gpa = s.base.gpa();
+            const range = s.selection() orelse input.TextRange{ .start = s.caret, .end = s.caret };
             const single = s.max_lines <= 1;
             const has_cr = std.mem.indexOfScalar(u8, typed, '\r') != null;
             const has_lf = std.mem.indexOfScalar(u8, typed, '\n') != null;
             if (!has_cr and !(single and has_lf)) {
-                try s.buf.insertSlice(gpa, s.caret, typed);
-                s.caret += typed.len;
-                return;
+                return s.replace(range, typed, record);
             }
 
             var flat: std.ArrayList(u8) = .empty;
@@ -836,12 +1386,11 @@ pub const TextField = struct {
                 if (c == '\r' and i + 1 < typed.len and typed[i + 1] == '\n') i += 1;
                 flat.appendAssumeCapacity(if (single) ' ' else '\n');
             }
-            try s.buf.insertSlice(gpa, s.caret, flat.items);
-            s.caret += flat.items.len;
+            try s.replace(range, flat.items, record);
         }
 
-        fn insertTyped(s: *State, typed: []const u8) bool {
-            s.insertText(typed) catch {
+        fn insertTyped(s: *State, typed: []const u8, record: bool) bool {
+            s.insertText(typed, record) catch {
                 s.base.sink().report(.oom, "text field could not insert typed text");
                 return false;
             };
@@ -850,41 +1399,73 @@ pub const TextField = struct {
 
         // -- callbacks -----------------------------------------------------
 
+        fn setAccessibleText(ctx: *anyopaque, text: []const u8) bool {
+            const s: *State = @ptrCast(@alignCast(ctx));
+            if (!s.enabled or !std.unicode.utf8ValidateSlice(text)) return false;
+            const previous_caret = s.caret;
+            const previous_anchor = s.anchor;
+            s.anchor = 0;
+            s.caret = s.buf.items.len;
+            if (!s.insertTyped(text, true)) {
+                s.caret = previous_caret;
+                s.anchor = previous_anchor;
+                return false;
+            }
+            s.anchor = null;
+            s.finishComposition();
+            s.afterEdit();
+            return true;
+        }
+
         fn onKey(ctx: *anyopaque, ev: input.KeyEvent) bool {
             const s: *State = @ptrCast(@alignCast(ctx));
+            if (!s.enabled) return false;
             if (s.on_key) |f| {
                 if (f(s.user_ctx, ev)) return true;
             }
             if (ev.action == .release) return false;
-            s.composing = null;
+            s.finishComposition();
+            if (!ev.mods.ctrl and !ev.mods.alt and !ev.mods.super and
+                (ev.keysym == .menu or (ev.keysym == .f10 and ev.mods.shift)))
+            {
+                return s.openMenuAtCaret();
+            }
+            if ((ev.mods.ctrl or ev.mods.super) and !ev.mods.alt) {
+                if (s.shortcut(ev)) |used| return used;
+            }
             // Keysym is not exhaustive, because a printable key carries a unicode
             // keysym, so the default prong is the printable path.
             switch (ev.keysym) {
                 .backspace => {
-                    if (s.backspace()) s.afterEdit() else s.afterMove();
+                    s.erase(s.selection() orelse .{ .start = grapheme.previousBoundary(s.buf.items, s.caret), .end = s.caret });
                     return true;
                 },
                 .delete => {
-                    if (s.deleteForward()) s.afterEdit() else s.afterMove();
+                    s.erase(s.selection() orelse .{ .start = s.caret, .end = grapheme.nextBoundary(s.buf.items, s.caret) });
                     return true;
                 },
-                .left => {
-                    s.caret = grapheme.previousBoundary(s.buf.items, s.caret);
-                    s.afterMove();
-                    return true;
-                },
-                .right => {
-                    s.caret = grapheme.nextBoundary(s.buf.items, s.caret);
+                .left, .right => {
+                    const forward = ev.keysym == .right;
+                    const range = s.selection();
+                    const at = if (range != null and !ev.mods.shift)
+                        (if (forward) range.?.end else range.?.start)
+                    else if (ev.mods.ctrl or ev.mods.alt)
+                        s.wordBoundary(forward)
+                    else if (forward)
+                        grapheme.nextBoundary(s.buf.items, s.caret)
+                    else
+                        grapheme.previousBoundary(s.buf.items, s.caret);
+                    s.moveTo(at, ev.mods.shift);
                     s.afterMove();
                     return true;
                 },
                 .home => {
-                    s.caret = if (s.visualLine()) |l| l.start else 0;
+                    s.moveTo(if (s.visualLine()) |l| l.start else 0, ev.mods.shift);
                     s.afterMove();
                     return true;
                 },
                 .end => {
-                    s.caret = if (s.visualLine()) |l| l.end else s.buf.items.len;
+                    s.moveTo(if (s.visualLine()) |l| l.end else s.buf.items.len, ev.mods.shift);
                     s.afterMove();
                     return true;
                 },
@@ -893,7 +1474,7 @@ pub const TextField = struct {
                     // terminal without the kitty protocol sends Shift and Enter
                     // as a plain Enter.
                     if (!(ev.mods.shift or ev.mods.alt) or s.max_lines <= 1) return false;
-                    if (!s.insertTyped("\n")) return true;
+                    if (!s.insertTyped("\n", true)) return true;
                     s.afterEdit();
                     return true;
                 },
@@ -902,11 +1483,11 @@ pub const TextField = struct {
                     const ro = s.syncedView() orelse return false;
                     const p = ro.para orelse return false;
                     const x = s.goal_x orelse ro.caret_x;
-                    if (ev.keysym == .up) {
-                        s.caret = if (ro.caret_line == 0) 0 else ro.byteAt(ro.caret_line - 1, x);
-                    } else {
-                        s.caret = if (ro.caret_line + 1 >= p.lines.len) s.buf.items.len else ro.byteAt(ro.caret_line + 1, x);
-                    }
+                    const at = if (ev.keysym == .up)
+                        (if (ro.caret_line == 0) 0 else ro.byteAt(ro.caret_line - 1, x))
+                    else
+                        (if (ro.caret_line + 1 >= p.lines.len) s.buf.items.len else ro.byteAt(ro.caret_line + 1, x));
+                    s.moveTo(boundaryAt(s.buf.items, at), ev.mods.shift);
                     s.goal_x = x;
                     s.showCaret();
                     phantom.markNeedsBuild(s);
@@ -918,7 +1499,7 @@ pub const TextField = struct {
                     // storage, so `insert` copies it before returning.
                     const typed = ev.text orelse return false;
                     if (typed.len == 0) return false;
-                    if (!s.insertTyped(typed)) return true;
+                    if (!s.insertTyped(typed, true)) return true;
                     s.afterEdit();
                     return true;
                 },
@@ -927,34 +1508,33 @@ pub const TextField = struct {
 
         fn onTextInput(ctx: *anyopaque, ev: input.TextInputEvent) bool {
             const s: *State = @ptrCast(@alignCast(ctx));
+            if (!s.enabled) return false;
             switch (ev) {
                 .commit => |text| {
+                    const record = s.composing == null;
                     s.removeComposition();
-                    if (!s.insertTyped(text)) return true;
+                    if (!s.insertTyped(text, record)) return true;
                     s.afterEdit();
                 },
                 .preedit => |preedit| {
+                    const record = s.composing == null;
                     s.removeComposition();
-                    const start = s.caret;
-                    if (!s.insertTyped(preedit.text)) return true;
+                    const start = if (s.selection()) |selected| selected.start else s.caret;
+                    if (!s.insertTyped(preedit.text, record)) return true;
                     const end = s.caret;
                     s.composing = .{ .start = start, .end = end };
-                    if (preedit.selection) |selection| {
-                        s.caret = start + @min(selection.end, end - start);
+                    if (preedit.selection) |ime_range| {
+                        s.caret = boundaryAt(s.buf.items, start + @min(ime_range.end, end - start));
                     }
                     s.afterEdit();
                 },
-                .finish_preedit => s.composing = null,
+                .finish_preedit => s.finishComposition(),
                 .delete_surrounding => |delete| {
                     s.removeComposition();
-                    const start = s.caret -| @min(delete.before_bytes, s.caret);
+                    const start = boundaryAt(s.buf.items, s.caret -| delete.before_bytes);
                     const after = @min(delete.after_bytes, s.buf.items.len - s.caret);
-                    const end = s.caret + after;
-                    if (start != end) {
-                        s.buf.replaceRangeAssumeCapacity(start, end - start, &.{});
-                        s.caret = start;
-                        s.afterEdit();
-                    } else s.afterMove();
+                    const end = boundaryAt(s.buf.items, s.caret + after);
+                    s.erase(.{ .start = start, .end = end });
                 },
                 .action => |action| if (action != .none) {
                     _ = onKey(s, .{ .keysym = .enter });
@@ -988,7 +1568,13 @@ pub const TextField = struct {
                     // usable. The fault names why it stopped blinking.
                     s.base.sink().report(.oom, "text field caret blink not scheduled");
                 };
+                if (s.paste_after_menu) {
+                    s.paste_after_menu = false;
+                    _ = s.requestPaste(true);
+                }
             } else {
+                s.drag = null;
+                s.last_click = null;
                 s.ticker.stop();
             }
             phantom.markNeedsBuild(s);
@@ -996,6 +1582,8 @@ pub const TextField = struct {
 
         fn onFrame(ctx: *anyopaque, elapsed: Ticker.Nanos) void {
             const s: *State = @ptrCast(@alignCast(ctx));
+            s.autoscrollDrag();
+            if (s.drag != null) return;
             if (s.blink_period <= 0) return;
             const on = @rem(@divTrunc(elapsed, s.blink_period), 2) == 0;
             // Only a phase change costs a rebuild. Otherwise the field would
@@ -1003,6 +1591,21 @@ pub const TextField = struct {
             if (on == s.caret_on) return;
             s.caret_on = on;
             phantom.markNeedsBuild(s);
+        }
+
+        fn autoscrollDrag(s: *State) void {
+            const drag = if (s.drag) |*active| active else return;
+            if (!drag.moved or !s.enabled) return;
+            const ro = s.ro orelse return;
+            const direction = ro.dragDirection(drag.point);
+            if (direction == 0) return;
+            const now = s.base.scheduler().now;
+            if (now < (drag.next_scroll orelse now)) return;
+            drag.next_scroll = now + drag_scroll_interval;
+            const at = ro.scrollDrag(drag.point, direction);
+            if (at == s.caret) return;
+            s.caret = at;
+            s.afterMove();
         }
     };
 };
@@ -1086,6 +1689,29 @@ test "a named TextField takes the focus by id, which is what a click on it does"
     try std.testing.expectEqualStrings("hi", s.value());
 }
 
+test "an outlined TextField paints the theme focus border and a disabled field skips focus" {
+    const gpa = std.testing.allocator;
+    var field = TextField{ .id = "prompt", .outlined = true };
+    var f = try Fixture.init(gpa, &field);
+    defer f.deinit();
+    try f.refresh();
+    try std.testing.expect(f.manager.focusById("prompt"));
+    try f.harness.pump();
+    const theme = theme_mod.defaultTheme(f.harness.owner);
+    const border = f.harness.canvas.list.primitives.items[1].rrect;
+    try std.testing.expectEqual(theme.color(.focus), border.color);
+    try std.testing.expectEqual(theme.controls.focus_width, border.stroke_width);
+
+    var disabled_field = TextField{ .id = "disabled", .outlined = true, .enabled = false };
+    var disabled = try Fixture.init(gpa, &disabled_field);
+    defer disabled.deinit();
+    try disabled.refresh();
+    try std.testing.expect(!disabled.manager.focusById("disabled"));
+    try disabled.harness.pump();
+    const disabled_border = disabled.harness.canvas.list.primitives.items[1].rrect;
+    try std.testing.expectEqual(theme.color(.disabled), disabled_border.color);
+}
+
 test "IME preedit is replaced by the next preedit and commit" {
     const gpa = std.testing.allocator;
     var field = TextField{};
@@ -1143,6 +1769,166 @@ test "typing inserts at the caret and not at the end of the text" {
     f.typeText("b");
     try std.testing.expectEqualStrings("abc", s.value());
     try std.testing.expectEqual(@as(usize, 2), s.caret);
+}
+
+test "TextField selects words with keys, edits the selection, and undoes or redoes each edit" {
+    var field = TextField{ .text = "one café" };
+    var fixture = try Fixture.init(std.testing.allocator, &field);
+    defer fixture.deinit();
+    try fixture.focus();
+    const state = try fixture.state();
+    const ctrl: input.Mods = .{ .ctrl = true };
+    const select_word: input.Mods = .{ .ctrl = true, .shift = true };
+    try std.testing.expect(fixture.manager.dispatch(.{ .keysym = .left, .mods = select_word }));
+    try std.testing.expectEqual(input.TextRange{ .start = 4, .end = 9 }, state.selection().?);
+    try std.testing.expect(fixture.manager.dispatch(.{ .keysym = input.Keysym.fromCodepoint('x'), .mods = ctrl }));
+    try std.testing.expectEqualStrings("one ", state.value());
+    try std.testing.expect(fixture.manager.dispatch(.{ .keysym = input.Keysym.fromCodepoint('v'), .mods = ctrl }));
+    try std.testing.expectEqualStrings("one café", state.value());
+    try std.testing.expect(fixture.manager.dispatch(.{ .keysym = input.Keysym.fromCodepoint('z'), .mods = ctrl }));
+    try std.testing.expectEqualStrings("one ", state.value());
+    try std.testing.expect(fixture.manager.dispatch(.{ .keysym = input.Keysym.fromCodepoint('z'), .mods = ctrl }));
+    try std.testing.expectEqualStrings("one café", state.value());
+    try std.testing.expectEqual(input.TextRange{ .start = 4, .end = 9 }, state.selection().?);
+    try std.testing.expect(fixture.manager.dispatch(.{ .keysym = input.Keysym.fromCodepoint('z'), .mods = select_word }));
+    try std.testing.expectEqualStrings("one ", state.value());
+}
+
+test "TextField replaces a grapheme selection with a pasted string as one edit" {
+    var field = TextField{ .text = "Ae\u{0301}B" };
+    var fixture = try Fixture.init(std.testing.allocator, &field);
+    defer fixture.deinit();
+    try fixture.focus();
+    fixture.press(.left);
+    try std.testing.expect(fixture.manager.dispatch(.{ .keysym = .left, .mods = .{ .shift = true } }));
+    try std.testing.expect(fixture.manager.dispatchTextInput(.{ .commit = "a\r\nb" }));
+    const state = try fixture.state();
+    try std.testing.expectEqualStrings("Aa bB", state.value());
+    try std.testing.expect(fixture.manager.dispatch(.{ .keysym = input.Keysym.fromCodepoint('z'), .mods = .{ .ctrl = true } }));
+    try std.testing.expectEqualStrings("Ae\u{0301}B", state.value());
+    try std.testing.expectEqual(input.TextRange{ .start = 1, .end = 4 }, state.selection().?);
+}
+
+test "a protected TextField never writes a selection to the desktop clipboard" {
+    const Spy = struct {
+        writes: usize = 0,
+
+        fn write(ctx: *anyopaque, _: []const u8) bool {
+            const spy: *@This() = @ptrCast(@alignCast(ctx));
+            spy.writes += 1;
+            return true;
+        }
+    };
+    var spy: Spy = .{};
+    var field = TextField{ .text = "protected selection", .obscure = true };
+    var fixture = try Fixture.init(std.testing.allocator, &field);
+    defer fixture.deinit();
+    fixture.harness.owner.platform = .{ .ctx = &spy, .write_clipboard = Spy.write };
+    try fixture.focus();
+    for ("acx") |letter| {
+        try std.testing.expect(fixture.manager.dispatch(.{
+            .keysym = input.Keysym.fromCodepoint(letter),
+            .mods = .{ .ctrl = true },
+        }));
+    }
+    try std.testing.expectEqual(@as(usize, 0), spy.writes);
+    try std.testing.expectEqualStrings("protected selection", (try fixture.state()).value());
+}
+
+test "text field context menu keeps selection, reuses clipboard actions, and restores focus" {
+    var field = TextField{ .text = "hello", .id = "field" };
+    var h = try testing.mount(std.testing.allocator, field.widget());
+    defer h.deinit();
+    h.viewport = .{ .width = 300, .height = 300 };
+    try h.pump();
+    try h.collectFocus();
+    try std.testing.expect(h.focus.focusById("field"));
+    try std.testing.expect(h.focus.dispatch(.{ .keysym = input.Keysym.fromCodepoint('a'), .mods = .{ .ctrl = true } }));
+    try h.pump();
+
+    const ro = try fieldRo(&h);
+    const point = ro.base.origin.add(.{ .x = 8, .y = 8 });
+    try std.testing.expect(input.Dispatcher.contextMenu(h.root, point));
+    try h.pump();
+    try h.collectFocus();
+    try h.pump();
+    try h.collectFocus();
+    try std.testing.expectEqual(input.TextRange{ .start = 0, .end = 5 }, ro.state.selection().?);
+    try std.testing.expectEqualStrings("phantom-menu-item-0", h.focus.focusedId().?);
+    try std.testing.expect(h.focus.dispatch(.{ .keysym = .down }));
+    try std.testing.expect(h.focus.dispatch(.{ .keysym = .enter }));
+    try h.pump();
+    try h.collectFocus();
+    try std.testing.expectEqualStrings("hello", h.owner.clipboard_text.items);
+    try std.testing.expectEqualStrings("field", h.focus.focusedId().?);
+
+    h.owner.clipboard_text.clearRetainingCapacity();
+    try h.owner.clipboard_text.appendSlice(h.gpa, "replacement");
+    try std.testing.expect(h.focus.dispatch(.{ .keysym = .f10, .mods = .{ .shift = true } }));
+    try h.pump();
+    try h.collectFocus();
+    try std.testing.expect(h.focus.dispatch(.{ .keysym = .down }));
+    try std.testing.expect(h.focus.dispatch(.{ .keysym = .down }));
+    try std.testing.expect(h.focus.dispatch(.{ .keysym = .enter }));
+    try h.pump();
+    try h.collectFocus();
+    try std.testing.expectEqualStrings("replacement", ro.state.value());
+    try std.testing.expectEqualStrings("field", h.focus.focusedId().?);
+}
+
+test "protected text field context menu disables cut and copy and closes with Escape" {
+    const field = TextField{ .text = "secret", .id = "hidden", .obscure = true };
+    var h = try testing.mount(std.testing.allocator, field.widget());
+    defer h.deinit();
+    try h.pump();
+    try h.collectFocus();
+    try std.testing.expect(h.focus.focusById("hidden"));
+    try std.testing.expect(h.focus.dispatch(.{ .keysym = input.Keysym.fromCodepoint('a'), .mods = .{ .ctrl = true } }));
+    try std.testing.expect(h.focus.dispatch(.{ .keysym = .menu }));
+    try h.pump();
+    try h.collectFocus();
+    try std.testing.expectEqualStrings("phantom-menu-item-3", h.focus.focusedId().?);
+    const nodes = try phantom.semantics.collect(h.gpa, h.root, h.focus);
+    defer h.gpa.free(nodes);
+    var disabled_count: usize = 0;
+    for (nodes) |node| {
+        if (node.properties.role != .menu_item) continue;
+        if (std.mem.eql(u8, node.properties.name, "Copy") or std.mem.eql(u8, node.properties.name, "Cut")) {
+            try std.testing.expect(node.properties.disabled);
+            disabled_count += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), disabled_count);
+    try std.testing.expect(h.focus.dispatch(.{ .keysym = .escape }));
+    try h.pump();
+    try h.collectFocus();
+    try std.testing.expect(h.owner.popup == null);
+    try std.testing.expectEqualStrings("hidden", h.focus.focusedId().?);
+}
+
+test "TextField pointer drags and double clicks select text through the dispatcher" {
+    var field = TextField{ .text = "one two three" };
+    var fixture = try Fixture.init(std.testing.allocator, &field);
+    defer fixture.deinit();
+    try fixture.harness.pump();
+    try fixture.refresh();
+    const state = try fixture.state();
+    const ro = state.ro.?;
+    const line = ro.para.?.lines[0];
+    const start = ro.base.origin.add(.{ .x = ro.xAt(line, 5), .y = 2 });
+    const finish = ro.base.origin.add(.{ .x = ro.xAt(line, 11), .y = 2 });
+    fixture.harness.tapAt(start);
+    try fixture.harness.pump();
+    fixture.harness.tapAt(start);
+    try std.testing.expectEqual(input.TextRange{ .start = 4, .end = 7 }, state.selection().?);
+
+    try fixture.harness.pump();
+    fixture.harness.dispatcher.down(fixture.harness.root, start);
+    try fixture.harness.moveAt(finish);
+    fixture.harness.dispatcher.up(fixture.harness.root, finish);
+    try std.testing.expectEqual(input.TextRange{ .start = 5, .end = 11 }, state.selection().?);
+    fixture.typeText("!");
+    try std.testing.expectEqualStrings("one t!ee", state.value());
 }
 
 test "backspace at position zero changes nothing and does not underflow" {
@@ -1489,18 +2275,25 @@ test "a long line scrolls so the caret stays inside the field" {
 
     const prims = f.harness.canvas.list.primitives.items;
     const caret = prims[0].rrect;
-    const run = prims[1].text;
+    try std.testing.expect(prims[1] == .push_clip);
+    const run = prims[2].text;
     // The run scrolled left, which is what puts the end of the line on screen.
     try std.testing.expect(run.origin.x < 0);
     // The caret is inside the field, not past its right edge.
     try std.testing.expect(caret.rect.x >= 0);
     try std.testing.expect(caret.rect.x + caret.rect.width <= 60.001);
 
+    try std.testing.expect(f.manager.dispatch(.{ .keysym = .left, .mods = .{ .shift = true } }));
+    try f.harness.pump();
+    const highlight = f.harness.canvas.list.primitives.items[0].rrect.rect;
+    try std.testing.expect(highlight.width > 0);
+    try std.testing.expect(highlight.x >= 0 and highlight.x + highlight.width <= 60.001);
+
     // Home brings the view back to the start of the line.
     f.press(.home);
     try f.harness.pump();
     const home_prims = f.harness.canvas.list.primitives.items;
-    try std.testing.expectEqual(@as(f32, 0), home_prims[1].text.origin.x);
+    try std.testing.expectEqual(@as(f32, 0), home_prims[2].text.origin.x);
     try std.testing.expectEqual(@as(f32, 0), home_prims[0].rrect.rect.x);
 }
 
@@ -1639,6 +2432,87 @@ test "a multi-line field grows from min_lines to max_lines and then scrolls" {
     const caret = m.h.canvas.list.primitives.items[0].rrect;
     try std.testing.expect(caret.rect.y >= 0);
     try std.testing.expect(caret.rect.y + caret.rect.height <= 32);
+}
+
+test "multiline drag scrolls in both directions while held and stops on release or cancel" {
+    var controller: TextFieldController = .{};
+    var field = TextField{
+        .text = "abc\ndef\nghi\njkl\nmno\npqr\nstu\nvwx",
+        .min_lines = 2,
+        .max_lines = 2,
+        .controller = &controller,
+    };
+    var fixture = try mountLoose(std.testing.allocator, &field);
+    const h = &fixture.h;
+    defer freeLoose(std.testing.allocator, h, fixture.col);
+    controller.setCaret(0);
+    try h.pump();
+    try h.collectFocus();
+    const ro = try fieldRo(h);
+    const inside = ro.base.origin.add(.{ .x = 8, .y = 8 });
+    const below = ro.base.origin.add(.{ .x = 8, .y = 80 });
+    const above = ro.base.origin.add(.{ .x = 8, .y = -8 });
+    h.dispatcher.down(h.root, inside);
+    try h.moveAt(below);
+    try std.testing.expectEqual(@as(usize, 0), ro.first_line);
+    for (1..4) |step| {
+        h.owner.scheduler.tick(@as(Ticker.Nanos, @intCast(step)) * drag_scroll_interval);
+        try h.pump();
+        try std.testing.expectEqual(step, ro.first_line);
+    }
+    try std.testing.expectEqual(input.TextRange{ .start = 1, .end = 17 }, ro.state.selection().?);
+    h.dispatcher.up(h.root, below);
+    h.owner.scheduler.tick(4 * drag_scroll_interval);
+    try h.pump();
+    try std.testing.expectEqual(@as(usize, 3), ro.first_line);
+
+    h.dispatcher.down(h.root, inside);
+    try h.moveAt(above);
+    h.owner.scheduler.tick(5 * drag_scroll_interval);
+    try h.pump();
+    try std.testing.expectEqual(@as(usize, 2), ro.first_line);
+    try std.testing.expectEqual(input.TextRange{ .start = 9, .end = 13 }, ro.state.selection().?);
+    h.dispatcher.cancel();
+    h.owner.scheduler.tick(6 * drag_scroll_interval);
+    try h.pump();
+    try std.testing.expectEqual(@as(usize, 2), ro.first_line);
+}
+
+test "multiline Shift arrows keep the anchor across wrapped rows and blank lines through undo" {
+    const text = "alpha beta gamma\n\nlast";
+    var controller: TextFieldController = .{};
+    var field = TextField{ .text = text, .max_lines = 5, .controller = &controller };
+    var fixture = try mountLoose(std.testing.allocator, &field);
+    const h = &fixture.h;
+    defer freeLoose(std.testing.allocator, h, fixture.col);
+    controller.setCaret(1);
+    try h.pump();
+    try focusLoose(h);
+    const ro = try fieldRo(h);
+    const shift: input.Mods = .{ .shift = true };
+    try std.testing.expect(h.focus.dispatch(.{ .keysym = .down, .mods = shift }));
+    try std.testing.expectEqual(input.TextRange{ .start = 1, .end = 7 }, ro.state.selection().?);
+    try std.testing.expect(h.focus.dispatch(.{ .keysym = .down, .mods = shift }));
+    try std.testing.expect(h.focus.dispatch(.{ .keysym = .down, .mods = shift }));
+    try std.testing.expect(h.focus.dispatch(.{ .keysym = .down, .mods = shift }));
+    try h.pump();
+    const selected = ro.state.selection().?;
+    try std.testing.expect(selected.end > 18);
+    const captured = selected;
+    var highlighted_blank = false;
+    for (h.canvas.list.primitives.items) |primitive| {
+        if (primitive == .rrect and std.meta.eql(primitive.rrect.color, ro.selection_color) and
+            primitive.rrect.rect.y == ro.base.origin.y + 3 * ro.line_height) highlighted_blank = true;
+    }
+    try std.testing.expect(highlighted_blank);
+    try std.testing.expect(h.focus.dispatch(.{ .keysym = .up, .mods = shift }));
+    try std.testing.expectEqual(@as(usize, 1), ro.state.selection().?.start);
+    try std.testing.expect(h.focus.dispatch(.{ .keysym = .down, .mods = shift }));
+    try std.testing.expectEqual(captured, ro.state.selection().?);
+    try std.testing.expect(h.focus.dispatchTextInput(.{ .commit = "X" }));
+    try std.testing.expect(h.focus.dispatch(.{ .keysym = input.Keysym.fromCodepoint('z'), .mods = .{ .ctrl = true } }));
+    try std.testing.expectEqualStrings(text, controller.text());
+    try std.testing.expectEqual(captured, ro.state.selection().?);
 }
 
 test "min_lines reserves height while the text is short" {

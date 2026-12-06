@@ -35,6 +35,10 @@ const RenderGestureDetector = struct {
         const self: *RenderGestureDetector = @fieldParentPtr("base", base);
         self.child = child;
     }
+    fn swallowScroll(_: *anyopaque, _: f32, _: f32) bool {
+        return true;
+    }
+
     // Fire on_tap only when the up point is within this detector's absolute bounds.
     // A drag-off before release is a cancel, no tap. The Dispatcher only delivers
     // on_up to the down target, so this bounds check makes the tap-vs-cancel decision.
@@ -50,6 +54,8 @@ const RenderGestureDetector = struct {
 
 pub const GestureDetector = struct {
     on_tap: ?*const fn (*anyopaque) void = null,
+    /// Prevent scroll deltas from reaching controls behind this detector.
+    blocks_scroll: bool = false,
     ctx: *anyopaque = undefined,
     child: Widget,
 
@@ -60,7 +66,11 @@ pub const GestureDetector = struct {
     fn install(ro: *RenderGestureDetector, self: *const GestureDetector) void {
         ro.on_tap = self.on_tap;
         ro.user_ctx = self.ctx;
-        ro.handlers = .{ .ctx = ro, .on_down = null, .on_up = RenderGestureDetector.upThunk, .on_move = null };
+        ro.handlers = .{
+            .ctx = ro,
+            .on_up = RenderGestureDetector.upThunk,
+            .on_scroll = if (self.blocks_scroll) RenderGestureDetector.swallowScroll else null,
+        };
         ro.base.pointer = &ro.handlers;
     }
     fn mount(ptr: *const anyopaque, bctx: *BuildContext, parent: ?*Element) anyerror!*Element {

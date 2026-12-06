@@ -76,10 +76,97 @@ pub const ColorScheme = struct {
             .purple_dark = hex("#9d7cd8"),
         };
     }
+
+    pub fn light() ColorScheme {
+        return .{
+            .bg = hex("#f1f4fa"),
+            .bg_dark = hex("#e5eaf3"),
+            .bg_medium = hex("#ffffff"),
+            .fg = hex("#172641"),
+            .fg_primary = hex("#283851"),
+            .fg_muted = hex("#4e5b73"),
+            .fg_dim = hex("#64728a"),
+            .blue = hex("#2452ac"),
+            .blue_light = hex("#214da5"),
+            .cyan = hex("#036778"),
+            .teal = hex("#00685f"),
+            .red = hex("#a72943"),
+            .red_dark = hex("#841932"),
+            .green = hex("#32631e"),
+            .yellow = hex("#735409"),
+            .orange = hex("#893b10"),
+            .purple = hex("#6335a0"),
+            .purple_dark = hex("#49257c"),
+        };
+    }
+
+    pub fn highContrast() ColorScheme {
+        return .{
+            .bg = hex("#000000"),
+            .bg_dark = hex("#000000"),
+            .bg_medium = hex("#111111"),
+            .fg = hex("#ffffff"),
+            .fg_primary = hex("#ffffff"),
+            .fg_muted = hex("#d2d2d2"),
+            .fg_dim = hex("#ababab"),
+            .blue = hex("#84c9ff"),
+            .blue_light = hex("#ffee60"),
+            .cyan = hex("#5cf6ff"),
+            .teal = hex("#78ffd4"),
+            .red = hex("#ff9ba8"),
+            .red_dark = hex("#ff7689"),
+            .green = hex("#b2ff89"),
+            .yellow = hex("#ffee60"),
+            .orange = hex("#ffb277"),
+            .purple = hex("#e3b6ff"),
+            .purple_dark = hex("#c79aff"),
+        };
+    }
+};
+
+/// Semantic color overrides. Omitted roles follow the theme's palette.
+pub const ColorRoles = struct {
+    surface: ?Color = null,
+    border: ?Color = null,
+    primary_action: ?Color = null,
+    on_primary_action: ?Color = null,
+    focus: ?Color = null,
+    disabled: ?Color = null,
+    validation_error: ?Color = null,
+    scrollbar_thumb: ?Color = null,
+    scrollbar_track: ?Color = null,
+};
+
+/// Logical font sizes for common text roles. Body text uses ThemeData.text_size.
+pub const Typography = struct {
+    page_title: f32 = 40,
+    heading: f32 = 20,
+    section_title: f32 = 17,
+    label: f32 = 17,
+    caption: f32 = 16,
+};
+
+pub const ControlStyle = struct {
+    radius: f32 = 8,
+    focus_width: f32 = 2,
+};
+
+pub const MotionStyle = struct {
+    reduce_motion: bool = false,
+    control_duration: i96 = 140 * std.time.ns_per_ms,
+    panel_duration: i96 = 200 * std.time.ns_per_ms,
+
+    pub fn duration(self: MotionStyle, requested: i96) i96 {
+        return if (self.reduce_motion) 0 else requested;
+    }
 };
 
 pub const ThemeData = struct {
     colors: ColorScheme,
+    roles: ColorRoles = .{},
+    typography: Typography = .{},
+    controls: ControlStyle = .{},
+    motion: MotionStyle = .{},
     heading_font: *Font,
     body_font: *Font,
     body_bold_font: *Font,
@@ -99,7 +186,59 @@ pub const ThemeData = struct {
     radius: f32,
     /// Opacity of a panel drawn over the wallpaper. 0 is invisible, 1 is opaque.
     surface_alpha: f32,
+
+    pub fn color(self: *const ThemeData, comptime role: std.meta.FieldEnum(ColorRoles)) Color {
+        return @field(self.roles, @tagName(role)) orelse switch (role) {
+            .surface => self.colors.bg_medium,
+            .border => self.colors.fg_dim,
+            .primary_action => self.colors.blue,
+            .on_primary_action => self.colors.bg_dark,
+            .focus => self.accent,
+            .disabled => Color.mix(self.colors.fg_dim, self.colors.bg, 0.6),
+            .validation_error => self.colors.red,
+            .scrollbar_thumb => self.colors.fg_muted,
+            .scrollbar_track => self.colors.bg_dark,
+        };
+    }
+
+    /// Use an opaque accent for primary actions and focus outlines.
+    pub fn withAccent(self: ThemeData, accent: Color) ThemeData {
+        var result = self;
+        const black = Color.rgb(0, 0, 0);
+        const white = Color.rgb(1, 1, 1);
+        result.accent = accent;
+        result.roles.focus = accent;
+        result.roles.primary_action = accent;
+        result.roles.on_primary_action = if (accent.contrastRatio(black) >= accent.contrastRatio(white)) black else white;
+        return result;
+    }
+
+    /// Recolor this theme while keeping its fonts and typography.
+    pub fn withPalette(self: ThemeData, palette: Palette) ThemeData {
+        var result = self;
+        result.colors = switch (palette) {
+            .dark => ColorScheme.tokyoNight(),
+            .light => ColorScheme.light(),
+            .high_contrast => ColorScheme.highContrast(),
+        };
+        result.text_color = result.colors.fg;
+        result.accent = result.colors.blue_light;
+        result.code_color = result.colors.teal;
+        result.code_background = result.colors.bg_dark;
+        result.roles = switch (palette) {
+            .dark => .{},
+            .light => .{ .on_primary_action = hex("#ffffff") },
+            .high_contrast => .{
+                .border = hex("#ffffff"),
+                .disabled = hex("#646464"),
+            },
+        };
+        if (palette == .high_contrast) result.controls.focus_width = @max(result.controls.focus_width, 3);
+        return result;
+    }
 };
+
+pub const Palette = enum { dark, light, high_contrast };
 
 /// The built-in Tokyo Night theme with Neuropol (heading) and Mesmerize Rg (body).
 /// Instance-owned: fonts are loaded into the BuildOwner on first call and freed when
