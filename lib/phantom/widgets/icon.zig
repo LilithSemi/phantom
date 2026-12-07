@@ -109,6 +109,7 @@ pub const Icon = struct {
     /// text takes, which a theme is free to dim on its own.
     fn resolveColor(self: *const Icon, parent: ?*Element, bctx: *phantom.BuildContext) geom.Color {
         if (self.color) |c| return c;
+        if (phantom.inheritedOf(parent, theme_mod.ContentColor)) |content| return content.color;
         const td = phantom.inheritedOf(parent, theme_mod.ThemeData) orelse theme_mod.defaultTheme(bctx.owner);
         return td.colors.fg;
     }

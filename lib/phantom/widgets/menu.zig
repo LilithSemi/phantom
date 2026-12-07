@@ -153,10 +153,12 @@ pub const Menu = struct {
                 const label = b.new(phantom.Text{
                     .text = entry.label,
                     .size = theme.typography.label,
+                    .color = if (selected == true) theme.color(.on_secondary_container) else theme.color(.on_surface),
                     .wrap = true,
                 }).widget();
                 out.* = b.new(phantom.Button{
-                    .variant = .secondary,
+                    .variant = if (selected == true) .tonal else .text,
+                    .radius = theme.shape.m,
                     .menu_item = selected == null,
                     .option_selected = selected,
                     .autofocus = selected == true,
@@ -181,3 +183,35 @@ pub const Menu = struct {
         }
     };
 };
+
+fn hasRRect(list: phantom.display_list.DisplayList, color: phantom.Color) bool {
+    for (list.primitives.items) |p| switch (p) {
+        .rrect => |r| if (std.meta.eql(r.color, color)) return true,
+        else => {},
+    };
+    return false;
+}
+
+test "Menu paints the selected item in the secondary container and others without a fill" {
+    const Noop = struct {
+        fn select(_: *anyopaque, _: usize) void {}
+        fn dismiss(_: *anyopaque) void {}
+    };
+    var ctx: u8 = 0;
+    const menu = Menu{
+        .label = "Choices",
+        .items = &.{ .{ .label = "One" }, .{ .label = "Two" } },
+        .selection = .{ .index = 1 },
+        .on_select = Noop.select,
+        .on_dismiss = Noop.dismiss,
+        .ctx = &ctx,
+    };
+    var h = try phantom.testing.mount(std.testing.allocator, menu.widget());
+    defer h.deinit();
+    try h.pump();
+    const theme = phantom.theme.defaultTheme(h.owner);
+    try std.testing.expect(hasRRect(h.canvas.list, theme.color(.secondary_container)));
+    var clear = theme.color(.on_surface);
+    clear.a = 0;
+    try std.testing.expect(hasRRect(h.canvas.list, clear));
+}

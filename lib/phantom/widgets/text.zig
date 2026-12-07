@@ -146,7 +146,7 @@ pub const Text = struct {
         return .{
             .font = self.font orelse td.body_font,
             .size = self.size orelse td.text_size,
-            .color = self.color orelse td.text_color,
+            .color = self.color orelse if (phantom.inheritedOf(parent, theme_mod.ContentColor)) |content| content.color else td.text_color,
         };
     }
 

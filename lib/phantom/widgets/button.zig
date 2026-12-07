@@ -12,8 +12,6 @@ const RenderObject = phantom.RenderObject;
 const BuildContext = phantom.BuildContext;
 const pointer = phantom.pointer;
 
-const black = geom.Color{ .r = 0, .g = 0, .b = 0, .a = 1 };
-
 const RenderButton = struct {
     base: RenderObject,
     gpa: std.mem.Allocator,
@@ -43,6 +41,8 @@ const RenderButton = struct {
     focus_color: geom.Color = undefined,
     focus_width: f32 = 0,
     radius: f32,
+    /// Inherited by the label and icon below the button.
+    content: theme_mod.ContentColor = .{ .color = .{} },
     border_width: f32,
     physical_radius: f32 = 0,
     physical_border: f32 = 0,
@@ -61,11 +61,11 @@ const RenderButton = struct {
     fn layoutFn(base: *RenderObject, c: layout.BoxConstraints) geom.PhysicalSize {
         const self: *RenderButton = @fieldParentPtr("base", base);
         if (self.tooltip) |tooltip| tooltip.scale = c.scale;
-        self.physical_radius = self.radius * c.scale;
         self.physical_border = self.border_width * c.scale;
         self.physical_focus = self.focus_width * c.scale;
-        if (self.child) |ch| return ch.layout(c);
-        return c.constrain(geom.PhysicalSize.zero);
+        const size = if (self.child) |ch| ch.layout(c) else c.constrain(geom.PhysicalSize.zero);
+        self.physical_radius = @min(self.radius * c.scale, @min(size.width, size.height) / 2);
+        return size;
     }
 
     fn paintColor(self: *RenderButton) geom.Color {
@@ -243,7 +243,9 @@ const RenderButton = struct {
 };
 
 pub const Button = struct {
-    pub const Variant = enum { primary, secondary };
+    /// `primary` is filled, `tonal` uses the secondary container, `secondary` is an
+    /// outline and `text` has no fill until hovered.
+    pub const Variant = enum { primary, tonal, secondary, text };
     pub const Disclosure = struct { id: phantom.semantics.Id, expanded: bool };
     pub const SelectTrigger = struct { label: []const u8, value: []const u8, expanded: bool };
 
@@ -262,6 +264,8 @@ pub const Button = struct {
     on_key: ?*const fn (*anyopaque, phantom.input.KeyEvent) bool = null,
     on_focus: ?*const fn (*anyopaque) void = null,
     padding: phantom.LogicalEdgeInsets = phantom.LogicalEdgeInsets.symmetric(24, 12),
+    /// Corner radius in logical units. A pill from the theme shape when unset.
+    radius: ?f32 = null,
     enabled: bool = true,
     on_tap: ?*const fn (*anyopaque) void = null,
     ctx: *anyopaque = undefined,
@@ -300,26 +304,47 @@ pub const Button = struct {
         ro.enabled = self.enabled;
         ro.on_tap = self.on_tap;
         ro.user_ctx = self.ctx;
-        ro.radius = theme.controls.radius;
+        ro.radius = self.radius orelse if (theme.controls.radius != (theme_mod.ControlStyle{}).radius) theme.controls.radius else theme.shape.full;
         ro.focus_color = theme.color(.focus);
         ro.focus_width = theme.controls.focus_width;
-        ro.disabled_color = theme.color(.disabled);
+        const on_surface = theme.color(.on_surface);
+        const clear: geom.Color = .{ .r = on_surface.r, .g = on_surface.g, .b = on_surface.b, .a = 0 };
+        const hovered: theme_mod.State = .{ .hovered = true };
+        const pressed: theme_mod.State = .{ .pressed = true };
+        ro.disabled_color = theme.roles.disabled orelse switch (self.variant) {
+            .primary, .tonal => theme_mod.stateFill(on_surface, on_surface, .{ .disabled = true }),
+            .secondary => theme_mod.stateContent(on_surface, .{ .disabled = true }),
+            .text => clear,
+        };
         switch (self.variant) {
-            .primary => {
-                const b = theme.color(.primary_action);
+            .primary, .tonal => {
+                const filled = self.variant == .primary;
+                const base = if (filled) theme.roles.primary_action orelse theme.color(.primary) else theme.color(.secondary_container);
+                const on = if (filled) theme.roles.on_primary_action orelse theme.color(.on_primary) else theme.color(.on_secondary_container);
                 ro.border_width = 0;
-                ro.base_color = b;
-                ro.hover_color = geom.Color.mix(b, black, 0.1);
-                ro.pressed_color = geom.Color.mix(b, black, 0.2);
+                ro.base_color = base;
+                ro.content.color = on;
+                ro.hover_color = theme_mod.stateFill(base, on, hovered);
+                ro.pressed_color = theme_mod.stateFill(base, on, pressed);
             },
             .secondary => {
-                const border = theme.color(.border);
+                const border = theme.roles.border orelse theme.color(.outline);
+                const on = theme.color(.primary);
                 ro.border_width = 1;
                 ro.base_color = border;
-                ro.hover_color = geom.Color.mix(border, ro.focus_color, 0.25);
-                ro.pressed_color = geom.Color.mix(border, ro.focus_color, 0.5);
+                ro.content.color = on;
+                ro.hover_color = theme_mod.stateFill(border, on, hovered);
+                ro.pressed_color = theme_mod.stateFill(border, on, pressed);
+            },
+            .text => {
+                ro.border_width = 0;
+                ro.base_color = clear;
+                ro.content.color = on_surface;
+                ro.hover_color = theme_mod.stateFill(clear, on_surface, hovered);
+                ro.pressed_color = theme_mod.stateFill(clear, on_surface, pressed);
             },
         }
+        if (!self.enabled) ro.content.color = theme_mod.stateContent(on_surface, .{ .disabled = true });
         ro.installHandlers(pending);
     }
 
@@ -382,6 +407,8 @@ pub const Button = struct {
             .vtable = &vtable,
             .type_name = @typeName(Button),
             .render_object = &ro.base,
+            .inherited_id = phantom.typeId(theme_mod.ContentColor),
+            .inherited_data = &ro.content,
             .depth = phantom.widget.depthOf(parent),
         };
         errdefer el.deinit(gpa);
@@ -411,7 +438,139 @@ pub const Button = struct {
     }
 };
 
-test "Button primary enabled: first display-list primitive is filled rrect with theme blue, hover/active colors, stroke_width 0" {
+fn firstRRect(list: phantom.display_list.DisplayList) ?phantom.display_list.RRect {
+    for (list.primitives.items) |p| switch (p) {
+        .rrect => |r| return r,
+        else => {},
+    };
+    return null;
+}
+
+fn paintedButton(gpa: std.mem.Allocator, owner: *phantom.BuildOwner, button: Button, canvas: *phantom.Canvas) !*Element {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var bctx = phantom.BuildContext{ .arena = arena.allocator(), .owner = owner };
+    const el = try button.widget().mount(&bctx, null);
+    _ = el.renderObject().?.layout(phantom.BoxConstraints.tight(.{ .width = 200, .height = 80 }));
+    try el.renderObject().?.paint(canvas, phantom.PhysicalOffset.zero);
+    return el;
+}
+
+test "Button variants take their fill and state colors from the tonal roles" {
+    const gpa = std.testing.allocator;
+    var sink = phantom.FaultSink{};
+    var owner = phantom.BuildOwner{ .gpa = gpa, .sink = &sink };
+    defer owner.deinit();
+    const theme = theme_mod.defaultTheme(&owner);
+    var leaf = phantom.ColoredBox{ .color = geom.Color.rgb(0, 0, 1) };
+
+    const filled = theme.color(.primary);
+    const tonal = theme.color(.secondary_container);
+    const cases = [_]struct { variant: Button.Variant, base: geom.Color, on: geom.Color, stroke: bool }{
+        .{ .variant = .primary, .base = filled, .on = theme.color(.on_primary), .stroke = false },
+        .{ .variant = .tonal, .base = tonal, .on = theme.color(.on_secondary_container), .stroke = false },
+        .{ .variant = .secondary, .base = theme.color(.outline), .on = theme.color(.primary), .stroke = true },
+    };
+    for (cases) |case| {
+        var canvas = phantom.Canvas.init(gpa);
+        defer canvas.deinit();
+        const el = try paintedButton(gpa, &owner, .{ .variant = case.variant, .child = leaf.widget() }, &canvas);
+        defer el.deinit(gpa);
+        const rr = firstRRect(canvas.list) orelse return error.NoRRect;
+        try std.testing.expectEqual(case.base, rr.color);
+        try std.testing.expectEqual(theme_mod.stateFill(case.base, case.on, .{ .hovered = true }), rr.hover_color.?);
+        try std.testing.expectEqual(theme_mod.stateFill(case.base, case.on, .{ .pressed = true }), rr.active_color.?);
+        try std.testing.expectEqual(case.stroke, rr.stroke_width > 0);
+    }
+}
+
+test "Button defaults to a pill and clamps the radius to half the height" {
+    const gpa = std.testing.allocator;
+    var sink = phantom.FaultSink{};
+    var owner = phantom.BuildOwner{ .gpa = gpa, .sink = &sink };
+    defer owner.deinit();
+    var leaf = phantom.ColoredBox{ .color = geom.Color.rgb(0, 0, 1) };
+    var canvas = phantom.Canvas.init(gpa);
+    defer canvas.deinit();
+    const el = try paintedButton(gpa, &owner, .{ .child = leaf.widget() }, &canvas);
+    defer el.deinit(gpa);
+    const rr = firstRRect(canvas.list) orelse return error.NoRRect;
+    try std.testing.expectEqual(@as(f32, 40), rr.radius);
+
+    var square = phantom.Canvas.init(gpa);
+    defer square.deinit();
+    const el2 = try paintedButton(gpa, &owner, .{ .radius = 8, .child = leaf.widget() }, &square);
+    defer el2.deinit(gpa);
+    try std.testing.expectEqual(@as(f32, 8), (firstRRect(square.list) orelse return error.NoRRect).radius);
+}
+
+test "Button text variant is clear until hovered and a disabled button uses the faded on_surface" {
+    const gpa = std.testing.allocator;
+    var sink = phantom.FaultSink{};
+    var owner = phantom.BuildOwner{ .gpa = gpa, .sink = &sink };
+    defer owner.deinit();
+    const theme = theme_mod.defaultTheme(&owner);
+    const on_surface = theme.color(.on_surface);
+    var leaf = phantom.ColoredBox{ .color = geom.Color.rgb(0, 0, 1) };
+
+    var canvas = phantom.Canvas.init(gpa);
+    defer canvas.deinit();
+    const el = try paintedButton(gpa, &owner, .{ .variant = .text, .child = leaf.widget() }, &canvas);
+    defer el.deinit(gpa);
+    const rr = firstRRect(canvas.list) orelse return error.NoRRect;
+    try std.testing.expectEqual(@as(f32, 0), rr.color.a);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.08), rr.hover_color.?.a, 0.0001);
+    try std.testing.expectEqual(on_surface.r, rr.hover_color.?.r);
+
+    var off = phantom.Canvas.init(gpa);
+    defer off.deinit();
+    const el2 = try paintedButton(gpa, &owner, .{ .enabled = false, .child = leaf.widget() }, &off);
+    defer el2.deinit(gpa);
+    const dr = firstRRect(off.list) orelse return error.NoRRect;
+    try std.testing.expectEqual(theme_mod.stateFill(on_surface, on_surface, .{ .disabled = true }), dr.color);
+
+    var off_outline = phantom.Canvas.init(gpa);
+    defer off_outline.deinit();
+    const el3 = try paintedButton(gpa, &owner, .{ .variant = .secondary, .enabled = false, .child = leaf.widget() }, &off_outline);
+    defer el3.deinit(gpa);
+    const orr = firstRRect(off_outline.list) orelse return error.NoRRect;
+    try std.testing.expectEqual(theme_mod.stateContent(on_surface, .{ .disabled = true }), orr.color);
+}
+
+test "Button role overrides win over the tonal roles" {
+    const gpa = std.testing.allocator;
+    var sink = phantom.FaultSink{};
+    var owner = phantom.BuildOwner{ .gpa = gpa, .sink = &sink };
+    defer owner.deinit();
+    _ = theme_mod.defaultTheme(&owner);
+    const action = geom.Color.rgb(1, 0, 0);
+    const edge = geom.Color.rgb(0, 1, 0);
+    const dim = geom.Color.rgb(0, 0, 1);
+    owner.default_theme.?.roles.primary_action = action;
+    owner.default_theme.?.roles.border = edge;
+    owner.default_theme.?.roles.disabled = dim;
+    var leaf = phantom.ColoredBox{ .color = geom.Color.rgb(0, 0, 1) };
+
+    var a = phantom.Canvas.init(gpa);
+    defer a.deinit();
+    const el = try paintedButton(gpa, &owner, .{ .child = leaf.widget() }, &a);
+    defer el.deinit(gpa);
+    try std.testing.expectEqual(action, (firstRRect(a.list) orelse return error.NoRRect).color);
+
+    var b = phantom.Canvas.init(gpa);
+    defer b.deinit();
+    const el2 = try paintedButton(gpa, &owner, .{ .variant = .secondary, .child = leaf.widget() }, &b);
+    defer el2.deinit(gpa);
+    try std.testing.expectEqual(edge, (firstRRect(b.list) orelse return error.NoRRect).color);
+
+    var c = phantom.Canvas.init(gpa);
+    defer c.deinit();
+    const el3 = try paintedButton(gpa, &owner, .{ .enabled = false, .child = leaf.widget() }, &c);
+    defer el3.deinit(gpa);
+    try std.testing.expectEqual(dim, (firstRRect(c.list) orelse return error.NoRRect).color);
+}
+
+test "Button primary enabled: first display-list primitive is a filled rrect in the primary role with state layer hover and active colors" {
     const gpa = std.testing.allocator;
     var sink = phantom.FaultSink{};
     var owner = phantom.BuildOwner{ .gpa = gpa, .sink = &sink };
@@ -436,14 +595,14 @@ test "Button primary enabled: first display-list primitive is filled rrect with 
     try std.testing.expect(prims.len >= 1);
     const rr = prims[0].rrect;
 
-    const blue = theme_mod.hex("#7aa2f7");
+    const blue = theme_mod.defaultTheme(&owner).color(.primary);
     try std.testing.expectApproxEqAbs(blue.r, rr.color.r, 0.01);
     try std.testing.expectApproxEqAbs(blue.g, rr.color.g, 0.01);
     try std.testing.expectApproxEqAbs(blue.b, rr.color.b, 0.01);
     try std.testing.expectEqual(@as(f32, 0), rr.stroke_width);
 
-    const expected_hover = geom.Color.mix(blue, black, 0.1);
-    const expected_active = geom.Color.mix(blue, black, 0.2);
+    const expected_hover = theme_mod.stateFill(blue, theme_mod.defaultTheme(&owner).color(.on_primary), .{ .hovered = true });
+    const expected_active = theme_mod.stateFill(blue, theme_mod.defaultTheme(&owner).color(.on_primary), .{ .pressed = true });
     try std.testing.expect(rr.hover_color != null);
     try std.testing.expect(rr.active_color != null);
     try std.testing.expectApproxEqAbs(expected_hover.r, rr.hover_color.?.r, 0.01);
@@ -452,7 +611,7 @@ test "Button primary enabled: first display-list primitive is filled rrect with 
     try std.testing.expectApproxEqAbs(expected_active.g, rr.active_color.?.g, 0.01);
 }
 
-test "Button secondary uses the theme border and mixes its hover color toward focus" {
+test "Button secondary uses the theme outline and moves its hover color toward primary" {
     const gpa = std.testing.allocator;
     var sink = phantom.FaultSink{};
     var owner = phantom.BuildOwner{ .gpa = gpa, .sink = &sink };
@@ -479,8 +638,8 @@ test "Button secondary uses the theme border and mixes its hover color toward fo
 
     try std.testing.expect(rr.stroke_width > 0);
     const theme = theme_mod.defaultTheme(&owner);
-    try std.testing.expectEqual(theme.color(.border), rr.color);
-    try std.testing.expectEqual(geom.Color.mix(theme.color(.border), theme.color(.focus), 0.25), rr.hover_color.?);
+    try std.testing.expectEqual(theme.color(.outline), rr.color);
+    try std.testing.expectEqual(theme_mod.stateFill(theme.color(.outline), theme.color(.primary), .{ .hovered = true }), rr.hover_color.?);
 }
 
 test "Button enabled installs handlers; disabled installs none and paints plain rrect" {
@@ -816,4 +975,58 @@ test "button tooltip uses a hover delay, survives pointer travel, and leaves foc
     h.focus.clear();
     try h.pump();
     try std.testing.expect(h.focus.tooltip == null);
+}
+
+fn firstTextColor(list: phantom.display_list.DisplayList) ?geom.Color {
+    for (list.primitives.items) |p| switch (p) {
+        .text => |t| return t.color,
+        else => {},
+    };
+    return null;
+}
+
+test "Button gives its label the content color of its variant and an explicit color still wins" {
+    const gpa = std.testing.allocator;
+    var plain = phantom.Text{ .text = "Go" };
+    var explicit = phantom.Text{ .text = "Go", .color = geom.Color.rgb(1, 0, 0) };
+    const cases = [_]struct { variant: Button.Variant, enabled: bool = true, fixed: bool = false, role: enum { on_primary, on_secondary_container, primary, on_surface, faded } }{
+        .{ .variant = .primary, .role = .on_primary },
+        .{ .variant = .tonal, .role = .on_secondary_container },
+        .{ .variant = .secondary, .role = .primary },
+        .{ .variant = .text, .role = .on_surface },
+        .{ .variant = .primary, .enabled = false, .role = .faded },
+        .{ .variant = .primary, .fixed = true, .role = .on_primary },
+    };
+    for (cases) |case| {
+        const button = Button{ .variant = case.variant, .enabled = case.enabled, .child = if (case.fixed) explicit.widget() else plain.widget() };
+        var h = try testing.mount(gpa, button.widget());
+        defer h.deinit();
+        h.viewport = .{ .width = 200, .height = 100 };
+        try h.pump();
+        const theme = theme_mod.defaultTheme(h.owner);
+        const expected = if (case.fixed) geom.Color.rgb(1, 0, 0) else switch (case.role) {
+            .on_primary => theme.color(.on_primary),
+            .on_secondary_container => theme.color(.on_secondary_container),
+            .primary => theme.color(.primary),
+            .on_surface => theme.color(.on_surface),
+            .faded => theme_mod.stateContent(theme.color(.on_surface), .{ .disabled = true }),
+        };
+        try std.testing.expectEqual(expected, firstTextColor(h.canvas.list) orelse return error.NoText);
+    }
+}
+
+test "Button gives an Icon label its content color" {
+    const gpa = std.testing.allocator;
+    const icon = phantom.Icon{ .id = .menu, .label = "Menu" };
+    const button = Button{ .child = icon.widget() };
+    var h = try testing.mount(gpa, button.widget());
+    defer h.deinit();
+    h.viewport = .{ .width = 200, .height = 100 };
+    try h.pump();
+    const theme = theme_mod.defaultTheme(h.owner);
+    for (h.canvas.list.primitives.items) |p| switch (p) {
+        .icon => |i| return try std.testing.expectEqual(theme.color(.on_primary), i.color),
+        else => {},
+    };
+    return error.NoIcon;
 }

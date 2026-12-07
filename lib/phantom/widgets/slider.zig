@@ -3,6 +3,7 @@ const std = @import("std");
 const phantom = @import("../../phantom.zig");
 const geom = phantom.geometry;
 const layout = phantom.layout;
+const theme_mod = phantom.theme;
 
 const RenderSlider = struct {
     base: phantom.RenderObject,
@@ -28,6 +29,7 @@ const RenderSlider = struct {
     track: geom.Color,
     knob: geom.Color,
     disabled: geom.Color,
+    disabled_active: geom.Color = undefined,
     on_changed: ?*const fn (*anyopaque, f32) void,
     user_ctx: *anyopaque,
 
@@ -45,11 +47,11 @@ const RenderSlider = struct {
         const rail = geom.PhysicalRect{ .x = o.x, .y = o.y + (base.size.height - rail_h) / 2, .width = base.size.width, .height = rail_h };
         try cv.fillRRect(rail, rail_h / 2, if (self.enabled) self.track else self.disabled);
         const fill_w = rail.width * self.fraction();
-        if (fill_w > 0) try cv.fillRRect(.{ .x = rail.x, .y = rail.y, .width = fill_w, .height = rail.height }, rail_h / 2, if (self.enabled) self.accent else self.disabled);
+        if (fill_w > 0) try cv.fillRRect(.{ .x = rail.x, .y = rail.y, .width = fill_w, .height = rail.height }, rail_h / 2, if (self.enabled) self.accent else self.disabled_active);
         const diameter = @min(18 * self.scale, @min(base.size.width, base.size.height));
         const cx = rail.x + std.math.clamp(fill_w, diameter / 2, rail.width - diameter / 2);
         const knob = geom.PhysicalRect{ .x = cx - diameter / 2, .y = o.y + (base.size.height - diameter) / 2, .width = diameter, .height = diameter };
-        try cv.fillRRect(knob, diameter / 2, if (self.enabled) self.knob else self.disabled);
+        try cv.fillRRect(knob, diameter / 2, if (self.enabled) self.knob else self.disabled_active);
         if (self.enabled and self.focused) try cv.strokeRRect(knob, diameter / 2, self.focus_width * self.scale, self.focus_color);
     }
     fn destroyFn(base: *phantom.RenderObject, gpa: std.mem.Allocator) void {
@@ -194,12 +196,14 @@ pub const Slider = struct {
         if (!ro.enabled) ro.dragging = false;
         ro.on_changed = self.on_changed;
         ro.user_ctx = self.ctx;
-        ro.accent = theme.accent;
+        const on_surface = theme.color(.on_surface);
+        ro.accent = theme.roles.primary_action orelse theme.color(.primary);
         ro.focus_color = theme.color(.focus);
         ro.focus_width = theme.controls.focus_width;
-        ro.track = theme.colors.fg_dim;
-        ro.knob = theme.colors.fg;
-        ro.disabled = geom.Color.mix(theme.colors.fg_dim, theme.colors.bg, 0.6);
+        ro.track = theme.color(.surface_high);
+        ro.knob = ro.accent;
+        ro.disabled = theme.roles.disabled orelse theme_mod.stateFill(on_surface, on_surface, .{ .disabled = true });
+        ro.disabled_active = if (theme.roles.disabled) |d| geom.Color.mix(d, on_surface, 0.5) else theme_mod.stateContent(on_surface, .{ .disabled = true });
         ro.install();
     }
     fn mount(ptr: *const anyopaque, b: *phantom.BuildContext, parent: ?*phantom.Element) anyerror!*phantom.Element {
@@ -278,4 +282,29 @@ test "Slider shares bounds and steps across keyboard and accessibility input" {
     try std.testing.expectEqual(@as(f32, 4), changed.value);
     try std.testing.expect(!phantom.semantics.perform(h.root, h.focus, nodes[0].id, .{ .set_value = std.math.nan(f64) }));
     try std.testing.expectEqual(@as(f32, 4), changed.value);
+}
+
+test "Slider rail is surface_high and the active part is primary" {
+    const slider: Slider = .{ .value = 0.5 };
+    var h = try phantom.testing.mount(std.testing.allocator, slider.widget());
+    defer h.deinit();
+    h.viewport = .{ .width = 180, .height = 28 };
+    try h.pump();
+    const theme = phantom.theme.defaultTheme(h.owner);
+    const items = h.canvas.list.primitives.items;
+    try std.testing.expectEqual(theme.color(.surface_high), items[0].rrect.color);
+    try std.testing.expectEqual(theme.color(.primary), items[1].rrect.color);
+}
+
+test "Slider keeps rail and fill apart when a disabled role override is set" {
+    var slider: Slider = .{ .value = 0.5, .enabled = false };
+    var h = try phantom.testing.mount(std.testing.allocator, slider.widget());
+    defer h.deinit();
+    h.owner.default_theme.?.roles.disabled = geom.Color.rgb(0.4, 0.4, 0.4);
+    var b = phantom.BuildContext{ .arena = h.arena.allocator(), .owner = h.owner };
+    try slider.widget().update(h.root, &b);
+    h.viewport = .{ .width = 180, .height = 28 };
+    try h.pump();
+    const items = h.canvas.list.primitives.items;
+    try std.testing.expect(!std.meta.eql(items[0].rrect.color, items[1].rrect.color));
 }

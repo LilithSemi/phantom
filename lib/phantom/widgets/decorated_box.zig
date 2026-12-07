@@ -24,10 +24,15 @@ const RenderDecoratedBox = struct {
     gradient_angle: ?f32 = null,
     corners: ?dl.CornerRadii = null,
     physical_corners: ?dl.CornerRadii = null,
+    /// A copy of the shadow specs, because the theme can change between frames.
+    shadows: [2]?phantom.theme.ShadowSpec = .{ null, null },
+    ring: ?geom.Color = null,
+    scale: f32 = 1,
 
     fn layoutFn(base: *RenderObject, c: layout.BoxConstraints) geom.PhysicalSize {
         const self: *RenderDecoratedBox = @fieldParentPtr("base", base);
         self.physical_radius = self.radius * c.scale;
+        self.scale = c.scale;
         self.physical_border = self.border_width * c.scale;
         self.physical_corners = if (self.corners) |k| .{ .tl = k.tl * c.scale, .tr = k.tr * c.scale, .br = k.br * c.scale, .bl = k.bl * c.scale } else null;
         if (self.child) |ch| return ch.layout(c); // proxy: pass constraints, size to child
@@ -36,6 +41,7 @@ const RenderDecoratedBox = struct {
     fn paintFn(base: *RenderObject, cv: *Canvas, offset: geom.PhysicalOffset) anyerror!void {
         const self: *RenderDecoratedBox = @fieldParentPtr("base", base);
         const rect = geom.PhysicalRect.fromOriginSize(offset, base.size);
+        if (self.shadows[0] != null or self.shadows[1] != null or self.ring != null) try cv.drawShadowPair(rect, self.physical_radius, self.shadows, self.ring, self.scale);
         const gradient: ?dl.Gradient = if (self.gradient_angle) |angle| .{ .angle = angle, .stops = &self.gradient_stops } else null;
         if (gradient != null or self.color != null) try cv.drawRRect(.{
             .rect = rect,
@@ -81,11 +87,22 @@ pub const DecoratedBox = struct {
     gradient: ?dl.Gradient = null,
     /// Logical radii for each corner in place of `radius`, for the fill and the border.
     corners: ?dl.CornerRadii = null,
+    /// Shadows drawn under the fill. `e0` draws none.
+    elevation: phantom.theme.Elevation = .e0,
     child: Widget,
 
     const vtable = Widget.VTable{ .mount = mount, .update = update };
     pub fn widget(self: *const DecoratedBox) Widget {
         return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    fn applyElevation(self: *const DecoratedBox, ro: *RenderDecoratedBox, anchor: ?*Element, bctx: *BuildContext) void {
+        ro.shadows = .{ null, null };
+        ro.ring = null;
+        if (self.elevation == .e0) return;
+        const data = phantom.inheritedOf(anchor, phantom.theme.ThemeData) orelse phantom.theme.defaultTheme(bctx.owner);
+        ro.shadows = data.shadowsFor(self.elevation);
+        if (data.elevation_outline) ro.ring = data.color(.outline);
     }
 
     fn mount(ptr: *const anyopaque, bctx: *BuildContext, parent: ?*Element) anyerror!*Element {
@@ -107,6 +124,7 @@ pub const DecoratedBox = struct {
             .corners = self.corners,
         };
         ro.setGradient(self.gradient);
+        self.applyElevation(ro, parent, bctx);
         const el = gpa.create(Element) catch |e| {
             gpa.destroy(ro);
             return e;
@@ -134,6 +152,7 @@ pub const DecoratedBox = struct {
         ro.border_width = self.border_width;
         ro.corners = self.corners;
         ro.setGradient(self.gradient);
+        self.applyElevation(ro, el.parent, bctx);
         el.child = try el.updateChild(el.child, self.child, bctx);
         ro.base.adoptChild(if (el.child) |c| c.renderObject() else null);
     }
@@ -273,4 +292,29 @@ test "DecoratedBox with a gradient and corners fills with both and gives the bor
     try std.testing.expectEqual(@as(f32, 2), border.stroke_width);
     try std.testing.expectEqual(@as(?phantom.display_list.Gradient, null), border.gradient);
     try std.testing.expectEqual(@as(?phantom.display_list.CornerRadii, want), border.corners);
+}
+
+test "DecoratedBox draws its elevation shadows before the fill" {
+    const gpa = std.testing.allocator;
+    var sink = phantom.FaultSink{};
+    var owner = phantom.BuildOwner{ .gpa = gpa, .sink = &sink };
+    defer owner.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var bctx = phantom.BuildContext{ .arena = arena.allocator(), .owner = &owner };
+
+    const box = phantom.ColoredBox{ .color = phantom.Color.rgb(1, 0, 0), .radius = 0 };
+    var db = DecoratedBox{ .color = phantom.Color.rgb(0, 0, 1), .radius = 4, .elevation = .e3, .child = box.widget() };
+    const el = try db.widget().mount(&bctx, null);
+    defer el.deinit(gpa);
+    _ = el.render_object.?.layout(layout.BoxConstraints.tightScaled(.{ .width = 80, .height = 40 }, 2));
+    var canvas = phantom.Canvas.init(gpa);
+    defer canvas.deinit();
+    try el.render_object.?.paint(&canvas, phantom.PhysicalOffset.zero);
+
+    const prims = canvas.list.primitives.items;
+    try std.testing.expectEqual(@as(usize, 4), prims.len);
+    try std.testing.expectEqual(@as(f32, 8), prims[0].shadow.radius);
+    try std.testing.expectEqual(@as(f32, 8), prims[1].shadow.radius);
+    try std.testing.expectEqual(phantom.Color.rgb(0, 0, 1), prims[2].rrect.color);
 }

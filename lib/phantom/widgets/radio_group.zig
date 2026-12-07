@@ -168,7 +168,14 @@ const Option = struct {
             const item = group.items[index];
             const checked = group.selected == index;
             const theme = phantom.Theme.of(b);
-            const color = if (!item.enabled) theme.colors.fg_muted else if (checked) theme.accent else theme.colors.fg_primary;
+            const on_surface = theme.color(.on_surface);
+            const color = if (!item.enabled)
+                theme.roles.disabled orelse phantom.theme.stateContent(on_surface, .{ .disabled = true })
+            else if (checked)
+                theme.roles.primary_action orelse theme.color(.primary)
+            else
+                theme.color(.outline);
+            const label_color = if (item.enabled) on_surface else color;
             const dot = b.new(phantom.SizedBox{
                 .width = 8,
                 .height = 8,
@@ -187,7 +194,7 @@ const Option = struct {
             var buffer: [64]u8 = undefined;
             return b.new(phantom.Button{
                 .id = try b.arena.dupe(u8, group.id(&buffer, index)),
-                .variant = .secondary,
+                .variant = .text,
                 .padding = .symmetric(14, 10),
                 .enabled = item.enabled,
                 .radio = .{ .index = index, .checked = checked },
@@ -199,7 +206,7 @@ const Option = struct {
                         .text = item.label,
                         .font = theme.body_bold_font,
                         .size = theme.typography.label,
-                        .color = color,
+                        .color = label_color,
                         .wrap = true,
                     }).widget(),
                 }) })).widget(),

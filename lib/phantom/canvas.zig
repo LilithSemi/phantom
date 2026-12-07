@@ -91,12 +91,19 @@ pub const Canvas = struct {
     /// A theme with outlines gets a ring just outside `rect` in place of shadows.
     pub fn drawElevation(self: *Canvas, rect: geom.PhysicalRect, radius: f32, level: theme.Elevation, data: *const theme.ThemeData, scale: f32) !void {
         if (level == .e0) return;
-        if (data.elevation_outline) {
+        const ring: ?geom.Color = if (data.elevation_outline) data.color(.outline) else null;
+        return self.drawShadowPair(rect, radius, data.shadowsFor(level), ring, scale);
+    }
+
+    /// Draw `specs` under `rect`, or a ring of `ring` just outside it when `ring`
+    /// is set. This is `drawElevation` for a caller that keeps a copy of the specs.
+    pub fn drawShadowPair(self: *Canvas, rect: geom.PhysicalRect, radius: f32, specs: [2]?theme.ShadowSpec, ring: ?geom.Color, scale: f32) !void {
+        if (ring) |color| {
             const w = scale;
-            const ring: geom.PhysicalRect = .{ .x = rect.x - w, .y = rect.y - w, .width = rect.width + 2 * w, .height = rect.height + 2 * w };
-            return self.strokeRRect(ring, radius + w, w, data.color(.outline));
+            const outer: geom.PhysicalRect = .{ .x = rect.x - w, .y = rect.y - w, .width = rect.width + 2 * w, .height = rect.height + 2 * w };
+            return self.strokeRRect(outer, radius + w, w, color);
         }
-        for (data.shadowsFor(level)) |spec| {
+        for (specs) |spec| {
             const s = spec orelse continue;
             try self.drawShadow(.{
                 .rect = rect,

@@ -245,6 +245,10 @@ fn onColor(c: Color) Color {
     return if (c.contrastRatio(black) >= c.contrastRatio(white)) black else white;
 }
 
+/// Default color for text and icons inside a control. A Text or Icon with its
+/// own color ignores it.
+pub const ContentColor = struct { color: Color };
+
 pub const ControlStyle = struct {
     radius: f32 = (Shape{}).s,
     focus_width: f32 = 2,

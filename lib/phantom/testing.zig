@@ -765,10 +765,9 @@ test "Tier 2: tapping a Button increments a stateful counter" {
     try std.testing.expectEqual(@as(u32, 1), state.count);
 }
 
-test "primary Button display list: filled blue rounded rect painted behind label" {
-    // Assert that a primary Button produces a filled (stroke_width == 0) rrect with
-    // the theme accent-blue color (#7aa2f7 ~ r=0.478 g=0.635 b=0.969) as its first
-    // display-list primitive. This is the T5 golden: brand color baked into the paint.
+test "primary Button display list: filled primary rounded rect painted behind label" {
+    // A primary Button produces a filled (stroke_width == 0) rrect in the primary
+    // role as its first display-list primitive.
     const gpa = std.testing.allocator;
     var font = try phantom.text.Font.load(gpa, phantom.text.builtin.neuropol_bytes);
     defer font.deinit(gpa);
@@ -787,18 +786,11 @@ test "primary Button display list: filled blue rounded rect painted behind label
     const rr = prims[0].rrect;
     // stroke_width == 0: filled, not a border ring
     try std.testing.expectEqual(@as(f32, 0), rr.stroke_width);
-    // blue #7aa2f7 ~ r=122/255 g=162/255 b=247/255
-    try std.testing.expectApproxEqAbs(@as(f32, 122.0 / 255.0), rr.color.r, 0.015);
-    try std.testing.expectApproxEqAbs(@as(f32, 162.0 / 255.0), rr.color.g, 0.015);
-    try std.testing.expectApproxEqAbs(@as(f32, 247.0 / 255.0), rr.color.b, 0.015);
+    const primary = phantom.theme.defaultTheme(t.owner).color(.primary);
+    try std.testing.expectApproxEqAbs(primary.r, rr.color.r, 0.015);
+    try std.testing.expectApproxEqAbs(primary.g, rr.color.g, 0.015);
+    try std.testing.expectApproxEqAbs(primary.b, rr.color.b, 0.015);
 }
-
-// Helpers for hover/press color assertions.
-// blue = #7aa2f7, black = {0,0,0,1}
-// hover = mix(blue, black, 0.1) means each channel = blue_ch * 0.9
-// pressed = mix(blue, black, 0.2) means each channel = blue_ch * 0.8
-const theme_blue = phantom.theme.hex("#7aa2f7");
-const black_color = phantom.Color{ .r = 0, .g = 0, .b = 0, .a = 1 };
 
 fn approxEq(a: f32, b: f32) bool {
     const diff = if (a > b) a - b else b - a;
@@ -806,7 +798,7 @@ fn approxEq(a: f32, b: f32) bool {
 }
 
 test "Harness.moveAt: primary Button hover and press change the display-list rrect color" {
-    // Mount a primary Button with a Text child. After pump the base color is theme blue.
+    // Mount a primary Button with a Text child. After pump the base color is the primary role.
     // moveAt into the button center -> rrect color flips to hover color.
     // Dispatcher.down -> pressed color. Dispatcher.up -> back to hover (still inside).
     // moveAt outside -> leave -> base color.
@@ -819,13 +811,16 @@ test "Harness.moveAt: primary Button hover and press change the display-list rre
     defer t.deinit();
     t.viewport = .{ .width = 200, .height = 100 };
     try t.pump();
+    const theme = phantom.theme.defaultTheme(t.owner);
+    const base = theme.color(.primary);
+    const on = theme.color(.on_primary);
 
-    // Base color == theme blue
+    // Base color is the primary role
     {
         const rr = t.canvas.list.primitives.items[0].rrect;
-        try std.testing.expect(approxEq(rr.color.r, theme_blue.r));
-        try std.testing.expect(approxEq(rr.color.g, theme_blue.g));
-        try std.testing.expect(approxEq(rr.color.b, theme_blue.b));
+        try std.testing.expect(approxEq(rr.color.r, base.r));
+        try std.testing.expect(approxEq(rr.color.g, base.g));
+        try std.testing.expect(approxEq(rr.color.b, base.b));
     }
 
     // Find the button render object center (it fills the viewport after Padding).
@@ -834,24 +829,24 @@ test "Harness.moveAt: primary Button hover and press change the display-list rre
     const cy = btn_ro.origin.y + btn_ro.size.height * 0.5;
     const center = phantom.PhysicalOffset{ .x = cx, .y = cy };
 
-    // moveAt center -> hover color = mix(blue, black, 0.1)
+    // moveAt center -> hover state layer
     try t.moveAt(center);
     {
         const rr = t.canvas.list.primitives.items[0].rrect;
-        const expected_hover = phantom.geometry.Color.mix(theme_blue, black_color, 0.1);
+        const expected_hover = phantom.theme.stateFill(base, on, .{ .hovered = true });
         try std.testing.expect(approxEq(rr.color.r, expected_hover.r));
         try std.testing.expect(approxEq(rr.color.g, expected_hover.g));
         try std.testing.expect(approxEq(rr.color.b, expected_hover.b));
         // hover color must differ from base
-        try std.testing.expect(!approxEq(rr.color.r, theme_blue.r) or !approxEq(rr.color.g, theme_blue.g));
+        try std.testing.expect(!approxEq(rr.color.r, base.r) or !approxEq(rr.color.g, base.g));
     }
 
-    // Press (down) -> pressed color = mix(blue, black, 0.2)
+    // Press (down) -> pressed state layer
     t.dispatcher.down(t.root, center);
     try t.pump();
     {
         const rr = t.canvas.list.primitives.items[0].rrect;
-        const expected_pressed = phantom.geometry.Color.mix(theme_blue, black_color, 0.2);
+        const expected_pressed = phantom.theme.stateFill(base, on, .{ .pressed = true });
         try std.testing.expect(approxEq(rr.color.r, expected_pressed.r));
         try std.testing.expect(approxEq(rr.color.g, expected_pressed.g));
         try std.testing.expect(approxEq(rr.color.b, expected_pressed.b));
@@ -862,7 +857,7 @@ test "Harness.moveAt: primary Button hover and press change the display-list rre
     try t.pump();
     {
         const rr = t.canvas.list.primitives.items[0].rrect;
-        const expected_hover = phantom.geometry.Color.mix(theme_blue, black_color, 0.1);
+        const expected_hover = phantom.theme.stateFill(base, on, .{ .hovered = true });
         try std.testing.expect(approxEq(rr.color.r, expected_hover.r));
         try std.testing.expect(approxEq(rr.color.g, expected_hover.g));
         try std.testing.expect(approxEq(rr.color.b, expected_hover.b));
@@ -872,9 +867,9 @@ test "Harness.moveAt: primary Button hover and press change the display-list rre
     try t.moveAt(.{ .x = -10, .y = -10 });
     {
         const rr = t.canvas.list.primitives.items[0].rrect;
-        try std.testing.expect(approxEq(rr.color.r, theme_blue.r));
-        try std.testing.expect(approxEq(rr.color.g, theme_blue.g));
-        try std.testing.expect(approxEq(rr.color.b, theme_blue.b));
+        try std.testing.expect(approxEq(rr.color.r, base.r));
+        try std.testing.expect(approxEq(rr.color.g, base.g));
+        try std.testing.expect(approxEq(rr.color.b, base.b));
     }
 }
 
@@ -902,7 +897,8 @@ test "Harness.moveAt: disabled Button ignores hover and tap does not fire on_tap
     t.viewport = .{ .width = 200, .height = 100 };
     try t.pump();
 
-    const expected_disabled = phantom.theme.defaultTheme(t.owner).color(.disabled);
+    const on_surface = phantom.theme.defaultTheme(t.owner).color(.on_surface);
+    const expected_disabled = phantom.theme.stateFill(on_surface, on_surface, .{ .disabled = true });
 
     // Disabled color on base pump
     {
@@ -910,6 +906,7 @@ test "Harness.moveAt: disabled Button ignores hover and tap does not fire on_tap
         try std.testing.expect(approxEq(rr.color.r, expected_disabled.r));
         try std.testing.expect(approxEq(rr.color.g, expected_disabled.g));
         try std.testing.expect(approxEq(rr.color.b, expected_disabled.b));
+        try std.testing.expectEqual(expected_disabled.a, rr.color.a);
     }
 
     // moveAt center: color must not change (no handlers installed)
@@ -920,6 +917,7 @@ test "Harness.moveAt: disabled Button ignores hover and tap does not fire on_tap
         try std.testing.expect(approxEq(rr.color.r, expected_disabled.r));
         try std.testing.expect(approxEq(rr.color.g, expected_disabled.g));
         try std.testing.expect(approxEq(rr.color.b, expected_disabled.b));
+        try std.testing.expectEqual(expected_disabled.a, rr.color.a);
     }
 
     // tapAt center: on_tap must NOT fire

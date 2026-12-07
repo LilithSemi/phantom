@@ -3,6 +3,7 @@ const std = @import("std");
 const phantom = @import("../../phantom.zig");
 const geom = phantom.geometry;
 const layout = phantom.layout;
+const theme_mod = phantom.theme;
 
 const RenderSwitch = struct {
     base: phantom.RenderObject,
@@ -22,6 +23,7 @@ const RenderSwitch = struct {
     knob: geom.Color,
     active_knob: geom.Color = undefined,
     disabled: geom.Color,
+    disabled_knob: geom.Color = undefined,
     focus_color: geom.Color = undefined,
     focus_width: f32 = 0,
     on_changed: ?*const fn (*anyopaque, bool) void,
@@ -44,7 +46,7 @@ const RenderSwitch = struct {
         const inset = 3 * self.scale;
         const diameter = @max(0, track.height - inset * 2);
         const x = track.x + inset + @max(0, track.width - inset * 2 - diameter) * t;
-        const knob = if (!self.enabled) geom.Color.mix(self.knob, self.disabled, 0.65) else geom.Color.mix(self.knob, self.active_knob, t);
+        const knob = if (!self.enabled) self.disabled_knob else geom.Color.mix(self.knob, self.active_knob, t);
         try cv.fillRRect(.{ .x = x, .y = track.y + inset, .width = diameter, .height = diameter }, diameter / 2, knob);
     }
     fn animationChanged(ctx: *anyopaque) void {
@@ -128,11 +130,13 @@ pub const Switch = struct {
         ro.height = self.height;
         ro.on_changed = self.on_changed;
         ro.user_ctx = self.ctx;
-        ro.active = theme.color(.primary_action);
-        ro.inactive = theme.color(.border);
-        ro.knob = theme.colors.fg;
-        ro.active_knob = theme.color(.on_primary_action);
-        ro.disabled = theme.color(.disabled);
+        const on_surface = theme.color(.on_surface);
+        ro.active = theme.roles.primary_action orelse theme.color(.primary);
+        ro.inactive = theme.color(.surface_high);
+        ro.knob = theme.color(.outline);
+        ro.active_knob = theme.roles.on_primary_action orelse theme.color(.on_primary);
+        ro.disabled = theme.roles.disabled orelse theme_mod.stateFill(on_surface, on_surface, .{ .disabled = true });
+        ro.disabled_knob = if (theme.roles.disabled) |d| geom.Color.mix(d, on_surface, 0.5) else theme_mod.stateContent(on_surface, .{ .disabled = true });
         ro.focus_color = theme.color(.focus);
         ro.focus_width = theme.controls.focus_width;
         ro.install();
@@ -187,7 +191,7 @@ test "Switch toggles by pointer and disabled switches do not install a pointer h
     defer disabled_harness.deinit();
     disabled_harness.viewport = .{ .width = 44, .height = 24 };
     try disabled_harness.pump();
-    try std.testing.expectEqual(theme.color(.disabled), disabled_harness.canvas.list.primitives.items[0].rrect.color);
+    try std.testing.expectEqual(phantom.theme.stateFill(theme.color(.on_surface), theme.color(.on_surface), .{ .disabled = true }), disabled_harness.canvas.list.primitives.items[0].rrect.color);
     changed.value = null;
     dispatcher.down(disabled_harness.root, .{ .x = 10, .y = 10 });
     dispatcher.up(disabled_harness.root, .{ .x = 10, .y = 10 });
@@ -229,4 +233,39 @@ test "Switch updates checked state immediately and snaps an active transition wh
     try std.testing.expect(knob(&h) > in_flight);
     const render: *RenderSwitch = @alignCast(@fieldParentPtr("base", h.root.renderObject().?));
     try std.testing.expect(!render.progress.isRunning());
+}
+
+test "Switch track and thumb follow the primary and surface roles" {
+    const gpa = std.testing.allocator;
+    var off: Switch = .{ .value = false };
+    var h = try phantom.testing.mount(gpa, off.widget());
+    defer h.deinit();
+    h.viewport = .{ .width = 44, .height = 24 };
+    try h.pump();
+    const theme = phantom.theme.defaultTheme(h.owner);
+    const items = h.canvas.list.primitives.items;
+    try std.testing.expectEqual(theme.color(.surface_high), items[0].rrect.color);
+    try std.testing.expectEqual(theme.color(.outline), items[items.len - 1].rrect.color);
+
+    var on: Switch = .{ .value = true };
+    var h_on = try phantom.testing.mount(gpa, on.widget());
+    defer h_on.deinit();
+    h_on.viewport = .{ .width = 44, .height = 24 };
+    try h_on.pump();
+    const on_items = h_on.canvas.list.primitives.items;
+    try std.testing.expectEqual(theme.color(.primary), on_items[0].rrect.color);
+    try std.testing.expectEqual(theme.color(.on_primary), on_items[on_items.len - 1].rrect.color);
+}
+
+test "Switch keeps track and thumb apart when a disabled role override is set" {
+    var control: Switch = .{ .value = false, .enabled = false };
+    var h = try phantom.testing.mount(std.testing.allocator, control.widget());
+    defer h.deinit();
+    h.owner.default_theme.?.roles.disabled = geom.Color.rgb(0.4, 0.4, 0.4);
+    var b = phantom.BuildContext{ .arena = h.arena.allocator(), .owner = h.owner };
+    try control.widget().update(h.root, &b);
+    h.viewport = .{ .width = 44, .height = 24 };
+    try h.pump();
+    const items = h.canvas.list.primitives.items;
+    try std.testing.expect(!std.meta.eql(items[0].rrect.color, items[items.len - 1].rrect.color));
 }
