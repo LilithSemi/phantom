@@ -838,3 +838,29 @@ test "renderPage: one input gives the same bytes on every run" {
     try std.testing.expectEqualStrings(first.html, second.html);
     try std.testing.expectEqualStrings(first.css, second.css);
 }
+
+test "renderPage: a gradient with corners puts both in the stylesheet, never in a style attribute" {
+    const gpa = std.testing.allocator;
+    var list = dl.DisplayList{};
+    defer list.deinit(gpa);
+    const stops = [_]dl.GradientStop{
+        .{ .offset = 0, .color = geom.Color.rgb(1, 0, 0) },
+        .{ .offset = 0.25, .color = geom.Color{ .r = 0, .g = 0, .b = 1, .a = 0.5 } },
+    };
+    try list.append(gpa, .{ .rrect = .{
+        .rect = .{ .x = 0, .y = 0, .width = 32, .height = 16 },
+        .radius = 0,
+        .color = geom.Color.rgb(0, 1, 0),
+        .gradient = .{ .angle = 45, .stops = &stops },
+        .corners = .{ .tl = 8, .tr = 8, .br = 0, .bl = 0 },
+    } });
+    var page = try buildPage(gpa, list);
+    defer page.deinit(gpa);
+
+    try std.testing.expect(std.mem.indexOf(u8, page.html, "style=") == null);
+    try std.testing.expectEqualStrings("<div class=\"p0\"><div class=\"p1 pb-182030763ed376\"></div></div>", page.html);
+    try std.testing.expectEqualStrings("html,body{margin:0;background:rgb(0,0,0)}" ++
+        ".p0{position:relative;width:4rem;height:2rem;background:rgb(0,0,0)}" ++
+        ".p1{position:absolute;left:0;top:0;width:2rem;height:1rem}" ++
+        ".pb-182030763ed376{border-radius:0.5rem 0.5rem 0 0;background-image:linear-gradient(45deg,rgba(255,0,0,1) 0%,rgba(0,0,255,0.5) 25%)}", page.css);
+}

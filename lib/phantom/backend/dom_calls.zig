@@ -3047,3 +3047,30 @@ test "dom_calls: a clip adopted at a server scroll region loses the region mark"
     try std.testing.expectEqual(@as(usize, 0), countLines(rec.log.items, "createElement"));
     try std.testing.expectEqual(@as(usize, 0), rec.misuse);
 }
+
+test "dom_calls: a gradient rrect adds its rule and sets no background on the element" {
+    const gpa = std.testing.allocator;
+    var rec = Recorder{ .gpa = gpa };
+    defer rec.deinit();
+    var list = display_list.DisplayList{};
+    defer list.deinit(gpa);
+    const stops = [_]display_list.GradientStop{
+        .{ .offset = 0, .color = geometry.Color.rgb(1, 1, 1) },
+        .{ .offset = 1, .color = geometry.Color.rgb(0, 0, 0) },
+    };
+    try list.append(gpa, .{ .rrect = .{
+        .rect = .{ .x = 0, .y = 0, .width = 16, .height = 16 },
+        .radius = 2,
+        .color = geometry.Color.rgb(1, 0, 0),
+        .gradient = .{ .stops = &stops },
+    } });
+    try render(gpa, rec.ops(), list, .{ .width = 100, .height = 100 }, geometry.Color.rgb(0, 0, 0), null, null, null, false);
+    const cls = classAt(rec.log.items, 0).?;
+    try std.testing.expect(std.mem.startsWith(u8, cls, "pb-"));
+    var want: [160]u8 = undefined;
+    try std.testing.expect(contains(rec.log.items, try std.fmt.bufPrint(&want, "addRule(.{s}{{background-image:linear-gradient(180deg,rgba(255,255,255,1) 0%,rgba(0,0,0,1) 100%)}})", .{cls})));
+    try std.testing.expect(contains(rec.log.items, "width:1rem;height:1rem;border-radius:0.125rem)"));
+    try std.testing.expect(!contains(rec.log.items, "rgba(255,0,0,1)"));
+    try std.testing.expect(!contains(rec.log.items, "cursor:pointer"));
+    try std.testing.expect(!contains(rec.log.items, "createElement(style)"));
+}

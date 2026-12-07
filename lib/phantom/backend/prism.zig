@@ -33,6 +33,12 @@ const Vtx = extern struct {
     cg: f32,
     cb: f32,
     ca: f32,
+    // Corner radii. The software driver takes 16 scalar inputs at most and
+    // this vertex has 16, so a gradient goes in the vertex colors.
+    tl: f32,
+    tr: f32,
+    br: f32,
+    bl: f32,
 };
 
 /// Text vertex: clip-space position, atlas UV, and per-glyph color.
@@ -60,6 +66,7 @@ fn attrOffset(name: []const u8) u32 {
     if (std.mem.eql(u8, name, "aPos")) return 0;
     if (std.mem.eql(u8, name, "aLocal")) return 8;
     if (std.mem.eql(u8, name, "aParams")) return 16;
+    if (std.mem.eql(u8, name, "aCorners")) return 48;
     return 32; // aColor
 }
 
@@ -329,12 +336,30 @@ fn appendQuad(verts: *std.ArrayList(Vtx), gpa: std.mem.Allocator, r: dl.RRect, v
     const cx = r.rect.x + hx - off.x;
     const cy = r.rect.y + hy - off.y;
     const local = [4][2]f32{ .{ -hx, -hy }, .{ hx, -hy }, .{ hx, hy }, .{ -hx, hy } };
+    const k = r.corners orelse dl.CornerRadii{ .tl = r.radius, .tr = r.radius, .br = r.radius, .bl = r.radius };
+    var colors: [4]geom.Color = @splat(r.color);
+    if (r.stroke_width <= 0) if (r.gradient) |g| {
+        std.debug.assert(g.stops.len == 2);
+        // A linear gradient is linear in position, so the interpolated vertex
+        // colors draw it exactly. CSS angles start at the top and turn
+        // clockwise, and local y points down. The half length puts the far
+        // corners on the end stops, as CSS does.
+        const rad = std.math.degreesToRadians(g.angle);
+        const dx = @sin(rad);
+        const dy = -@cos(rad);
+        const half = @abs(hx * dx) + @abs(hy * dy);
+        for (&colors, local) |*c, l| {
+            const t = if (half > 0) (l[0] * dx + l[1] * dy) / half * 0.5 + 0.5 else 0.5;
+            c.* = geom.Color.mix(g.stops[0].color, g.stops[1].color, std.math.clamp(t, 0, 1));
+        }
+    };
     var v: [4]Vtx = undefined;
     for (0..4) |i| {
         const lx = local[i][0];
         const ly = local[i][1];
         const clip = toClip(cx + lx, cy + ly, vp, flip_y);
-        v[i] = .{ .x = clip[0], .y = clip[1], .lx = lx, .ly = ly, .hx = hx, .hy = hy, .r = r.radius, .sw = r.stroke_width, .cr = r.color.r, .cg = r.color.g, .cb = r.color.b, .ca = r.color.a };
+        const c = colors[i];
+        v[i] = .{ .x = clip[0], .y = clip[1], .lx = lx, .ly = ly, .hx = hx, .hy = hy, .r = r.radius, .sw = r.stroke_width, .cr = c.r, .cg = c.g, .cb = c.b, .ca = c.a, .tl = k.tl, .tr = k.tr, .br = k.br, .bl = k.bl };
     }
     const idx = [6]usize{ 0, 1, 2, 0, 2, 3 };
     for (idx) |i| try verts.append(gpa, v[i]);
@@ -910,7 +935,7 @@ pub const builds_here = builtin.target.os.tag != .windows;
 /// return the first driver that merely STARTED, and a compute-only driver starts
 /// perfectly well. This is the narrower question that remains, and it is a real
 /// one, because the two probes ask about different shaders. prism's uses one
-/// attribute; phantom's rounded rect uses four, and a driver has been known to
+/// attribute; phantom's rounded rect uses five, and a driver has been known to
 /// draw the first and silently drop the second (prism's software rasterizer
 /// dropped every shader with more than eight scalar inputs, which is exactly
 /// what phantom's rects have and its text does not).

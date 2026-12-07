@@ -91,12 +91,15 @@ fn cellBounds(rect: geom.PhysicalRect, ctx: Ctx, grid: *CellGrid) Bounds {
 
 fn paintFill(grid: *CellGrid, r: dl.RRect, ctx: Ctx) void {
     const b = cellBounds(r.rect, ctx, grid);
-    const color = Rgb.fromColor(r.color);
+    // A cell holds one color, so a gradient gives its middle color. The grid
+    // also drops `corners` and draws the shape with `radius`.
+    const flat = r.flatColor();
+    const color = Rgb.fromColor(flat);
     var row = b.r0;
     while (row < b.r1) : (row += 1) {
         var col = b.c0;
         while (col < b.c1) : (col += 1) {
-            const cov = fillCoverage(r, col, row, ctx) * r.color.a;
+            const cov = fillCoverage(r, col, row, ctx) * flat.a;
             // blendBg clears the cell's glyph once coverage reaches its opaque
             // threshold, so a fill painted after a border erases the border glyph
             // it lands on, matching the painter's algorithm order the GPU backend
@@ -1216,4 +1219,59 @@ test "a rule filling a tall box stays one column wide" {
         // Column 1 is the doubling this test exists to catch.
         try std.testing.expectEqual(@as(u21, ' '), g.cellAt(1, @intCast(row)).?.ch);
     }
+}
+
+test "a gradient fill paints every cell in the color at the middle of the gradient" {
+    const gpa = std.testing.allocator;
+    var g = try CellGrid.init(gpa, 4, 4);
+    defer g.deinit();
+    g.clear(.{ .r = 0, .g = 0, .b = 0 });
+
+    const stops = [_]dl.GradientStop{
+        .{ .offset = 0, .color = geom.Color.rgb(1, 0, 0) },
+        .{ .offset = 1, .color = geom.Color.rgb(0, 0, 1) },
+    };
+    var list: DisplayList = .{};
+    defer list.deinit(gpa);
+    try list.append(gpa, .{ .rrect = .{
+        .rect = .{ .x = 0, .y = 0, .width = 16, .height = 32 },
+        .radius = 0,
+        .color = geom.Color.rgb(0, 1, 0),
+        .gradient = .{ .stops = &stops },
+    } });
+    try render(&g, list, .{ .cell_w = 8, .cell_h = 16 });
+
+    for ([_][2]u16{ .{ 0, 0 }, .{ 1, 1 } }) |at| {
+        const bg = g.cellAt(at[0], at[1]).?.bg;
+        try std.testing.expectApproxEqAbs(@as(f32, 128), @as(f32, @floatFromInt(bg.r)), 1);
+        try std.testing.expectEqual(@as(u8, 0), bg.g);
+        try std.testing.expectApproxEqAbs(@as(f32, 128), @as(f32, @floatFromInt(bg.b)), 1);
+    }
+}
+
+test "corners do not change what the grid draws" {
+    const gpa = std.testing.allocator;
+    var plain = try CellGrid.init(gpa, 6, 6);
+    defer plain.deinit();
+    var cornered = try CellGrid.init(gpa, 6, 6);
+    defer cornered.deinit();
+    plain.clear(.{ .r = 0, .g = 0, .b = 0 });
+    cornered.clear(.{ .r = 0, .g = 0, .b = 0 });
+
+    const base: dl.RRect = .{
+        .rect = .{ .x = 0, .y = 0, .width = 40, .height = 80 },
+        .radius = 0,
+        .color = geom.Color.rgb(1, 1, 1),
+    };
+    var list: DisplayList = .{};
+    defer list.deinit(gpa);
+    try list.append(gpa, .{ .rrect = base });
+    try render(&plain, list, .{ .cell_w = 8, .cell_h = 16 });
+
+    var with_corners = base;
+    with_corners.corners = .{ .tl = 40, .tr = 0, .br = 40, .bl = 0 };
+    list.primitives.items[0].rrect = with_corners;
+    try render(&cornered, list, .{ .cell_w = 8, .cell_h = 16 });
+
+    for (plain.back, cornered.back) |a, b| try std.testing.expect(a.eql(b));
 }

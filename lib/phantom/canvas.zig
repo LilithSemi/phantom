@@ -13,15 +13,21 @@ pub const Canvas = struct {
     opacity: f32 = 1,
     inert: bool = false,
     tooltip: ?@import("widgets/tooltip.zig").Request = null,
+    /// Holds the tinted gradient stops of the frame.
+    stops: std.heap.ArenaAllocator.State = .init,
 
     pub fn init(gpa: std.mem.Allocator) Canvas {
         return .{ .gpa = gpa };
     }
     pub fn deinit(self: *Canvas) void {
         self.list.deinit(self.gpa);
+        self.stops.promote(self.gpa).deinit();
     }
     pub fn clear(self: *Canvas) void {
         self.list.clear();
+        var stops = self.stops.promote(self.gpa);
+        _ = stops.reset(.retain_capacity);
+        self.stops = stops.state;
         self.tooltip = null;
     }
     fn tint(self: *const Canvas, color: geom.Color) geom.Color {
@@ -44,6 +50,33 @@ pub const Canvas = struct {
 
     pub fn strokeRRectStates(self: *Canvas, rect: geom.PhysicalRect, radius: f32, width: f32, base: geom.Color, hover: geom.Color, active: geom.Color) !void {
         try self.list.append(self.gpa, .{ .rrect = .{ .rect = rect, .radius = radius, .color = self.tint(base), .stroke_width = width, .hover_color = if (self.inert) null else self.tint(hover), .active_color = if (self.inert) null else self.tint(active) } });
+    }
+
+    pub fn fillRRectGradient(self: *Canvas, rect: geom.PhysicalRect, radius: f32, gradient: dl.Gradient) !void {
+        try self.drawRRect(.{ .rect = rect, .radius = radius, .color = gradient.colorAt(0.5), .gradient = gradient });
+    }
+
+    /// `radius` gets the largest corner, for a backend that ignores corners.
+    pub fn fillRRectCorners(self: *Canvas, rect: geom.PhysicalRect, corners: dl.CornerRadii, color: geom.Color) !void {
+        try self.drawRRect(.{ .rect = rect, .radius = @max(corners.tl, corners.tr, corners.br, corners.bl), .color = color, .corners = corners });
+    }
+
+    /// Append `r` with every color tinted. The gradient stops are copied, so
+    /// the caller can reuse its stop storage at once.
+    pub fn drawRRect(self: *Canvas, r: dl.RRect) !void {
+        var rr = r;
+        rr.color = self.tint(r.color);
+        rr.hover_color = if (self.inert) null else if (r.hover_color) |c| self.tint(c) else null;
+        rr.active_color = if (self.inert) null else if (r.active_color) |c| self.tint(c) else null;
+        if (r.gradient) |g| {
+            std.debug.assert(g.stops.len == 2);
+            var arena = self.stops.promote(self.gpa);
+            defer self.stops = arena.state;
+            const stops = try arena.allocator().alloc(dl.GradientStop, g.stops.len);
+            for (stops, g.stops) |*to, from| to.* = .{ .offset = from.offset, .color = self.tint(from.color) };
+            rr.gradient = .{ .angle = g.angle, .stops = stops };
+        }
+        try self.list.append(self.gpa, .{ .rrect = rr });
     }
 
     pub fn drawText(self: *Canvas, run: dl.TextRun) !void {
@@ -175,4 +208,40 @@ test "drawText records a text primitive carrying glyphs, string and color" {
     try std.testing.expectEqualStrings("Hi", t.text);
     try std.testing.expectEqual(@as(f32, 5), t.origin.x);
     try std.testing.expectEqual(geom.Color.rgb(1, 1, 1), t.color);
+}
+
+test "fillRRectGradient records a copy of the stops, tinted by the opacity" {
+    var c = Canvas.init(std.testing.allocator);
+    defer c.deinit();
+    c.opacity = 0.5;
+    var stops = [_]dl.GradientStop{
+        .{ .offset = 0, .color = geom.Color.rgb(1, 0, 0) },
+        .{ .offset = 1, .color = geom.Color.rgb(0, 0, 1) },
+    };
+    try c.fillRRectGradient(.{ .x = 0, .y = 0, .width = 10, .height = 10 }, 3, .{ .angle = 90, .stops = &stops });
+    stops[0].color = geom.Color.rgb(0, 1, 0);
+
+    const r = c.list.primitives.items[0].rrect;
+    try std.testing.expectEqual(@as(f32, 3), r.radius);
+    try std.testing.expectEqual(@as(?dl.CornerRadii, null), r.corners);
+    const g = r.gradient.?;
+    try std.testing.expectEqual(@as(f32, 90), g.angle);
+    try std.testing.expectEqual(@as(usize, 2), g.stops.len);
+    try std.testing.expectEqual(@as(f32, 1), g.stops[0].color.r);
+    try std.testing.expectEqual(@as(f32, 0.5), g.stops[0].color.a);
+    try std.testing.expectEqual(@as(f32, 0.5), g.stops[1].color.a);
+
+    c.clear();
+    try std.testing.expectEqual(@as(usize, 0), c.list.primitives.items.len);
+}
+
+test "fillRRectCorners records the four radii and no gradient" {
+    var c = Canvas.init(std.testing.allocator);
+    defer c.deinit();
+    const corners: dl.CornerRadii = .{ .tl = 0, .tr = 2, .br = 8, .bl = 4 };
+    try c.fillRRectCorners(.{ .x = 0, .y = 0, .width = 20, .height = 20 }, corners, geom.Color.rgb(0, 1, 0));
+    const r = c.list.primitives.items[0].rrect;
+    try std.testing.expectEqual(@as(?dl.CornerRadii, corners), r.corners);
+    try std.testing.expectEqual(@as(?dl.Gradient, null), r.gradient);
+    try std.testing.expectEqual(@as(f32, 0), r.stroke_width);
 }

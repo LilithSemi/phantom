@@ -98,6 +98,32 @@ fn stateDecl(buf: *[state_decl_len]u8, prop: []const u8, c: geometry.Color) []co
     return std.fmt.bufPrint(buf, "{s}:rgba({d},{d},{d},{s})", .{ prop, dom.ch(c.r), dom.ch(c.g), dom.ch(c.b), dom.alpha(&abuf, c.a) }) catch unreachable;
 }
 
+/// A gradient stop offset printed as a CSS percent with `{f}`, with at most two
+/// decimals and no trailing zeros.
+const Percent = struct {
+    offset: f32,
+
+    pub fn format(self: Percent, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const max = 1.0e6;
+        const v: f64 = if (std.math.isNan(self.offset)) 0 else std.math.clamp(self.offset, -max, max);
+        const units: i64 = @intFromFloat(@round(v * 10000.0));
+        if (units < 0) try w.writeByte('-');
+        const abs = @abs(units);
+        try w.print("{d}", .{abs / 100});
+        const frac = abs % 100;
+        if (frac != 0) {
+            var buf: [2]u8 = undefined;
+            const digits = std.fmt.bufPrint(&buf, "{d:0>2}", .{frac}) catch unreachable;
+            try w.print(".{s}", .{std.mem.trimEnd(u8, digits, "0")});
+        }
+        try w.writeByte('%');
+    }
+};
+
+fn percent(offset: f32) Percent {
+    return .{ .offset = offset };
+}
+
 /// One open element while `build` walks the list. A scroll region keeps its
 /// outer node here and collects its content under the inner node.
 const Frame = struct {
@@ -172,18 +198,39 @@ const Builder = struct {
     fn rrect(self: *Builder, r: display_list.RRect) !void {
         const o = self.offset();
         var abuf: [8]u8 = undefined;
-        const style = if (r.stroke_width > 0)
-            try self.arena.print("position:absolute;left:{f};top:{f};width:{f};height:{f};border-radius:{f};box-sizing:border-box;border:{f} solid rgba({d},{d},{d},{s});background:transparent", .{ dom.rem(r.rect.x - o.x), dom.rem(r.rect.y - o.y), dom.rem(r.rect.width), dom.rem(r.rect.height), dom.rem(r.radius), dom.rem(r.stroke_width), dom.ch(r.color.r), dom.ch(r.color.g), dom.ch(r.color.b), dom.alpha(&abuf, r.color.a) })
+        const stroked = r.stroke_width > 0;
+        const gradient = if (stroked) null else r.gradient;
+        // The class rule holds the corners and the gradient. An element style
+        // would win over the rule, so the style leaves these out.
+        const radius = if (r.corners != null) "" else try self.arena.print(";border-radius:{f}", .{dom.rem(r.radius)});
+        const paint = if (stroked)
+            try self.arena.print(";box-sizing:border-box;border:{f} solid rgba({d},{d},{d},{s});background:transparent", .{ dom.rem(r.stroke_width), dom.ch(r.color.r), dom.ch(r.color.g), dom.ch(r.color.b), dom.alpha(&abuf, r.color.a) })
+        else if (gradient != null)
+            ""
         else
-            try self.arena.print("position:absolute;left:{f};top:{f};width:{f};height:{f};border-radius:{f};background:rgba({d},{d},{d},{s})", .{ dom.rem(r.rect.x - o.x), dom.rem(r.rect.y - o.y), dom.rem(r.rect.width), dom.rem(r.rect.height), dom.rem(r.radius), dom.ch(r.color.r), dom.ch(r.color.g), dom.ch(r.color.b), dom.alpha(&abuf, r.color.a) });
+            try self.arena.print(";background:rgba({d},{d},{d},{s})", .{ dom.ch(r.color.r), dom.ch(r.color.g), dom.ch(r.color.b), dom.alpha(&abuf, r.color.a) });
+        const style = try self.arena.print("position:absolute;left:{f};top:{f};width:{f};height:{f}{s}{s}", .{ dom.rem(r.rect.x - o.x), dom.rem(r.rect.y - o.y), dom.rem(r.rect.width), dom.rem(r.rect.height), radius, paint });
 
-        if (r.hover_color == null and r.active_color == null) {
+        var shape: std.ArrayList(u8) = .empty;
+        if (r.corners) |k| try shape.print(self.arena, "border-radius:{f} {f} {f} {f}", .{ dom.rem(k.tl), dom.rem(k.tr), dom.rem(k.br), dom.rem(k.bl) });
+        if (gradient) |g| {
+            std.debug.assert(g.stops.len == 2);
+            if (shape.items.len > 0) try shape.append(self.arena, ';');
+            try shape.print(self.arena, "background-image:linear-gradient({d}deg", .{g.angle});
+            for (g.stops) |stop| {
+                try shape.print(self.arena, ",rgba({d},{d},{d},{s}) {f}", .{ dom.ch(stop.color.r), dom.ch(stop.color.g), dom.ch(stop.color.b), dom.alpha(&abuf, stop.color.a), percent(stop.offset) });
+            }
+            try shape.append(self.arena, ')');
+        }
+
+        const interactive = r.hover_color != null or r.active_color != null;
+        if (!interactive and shape.items.len == 0) {
             return self.add(.{ .kind = .element, .tag = "div", .style = style });
         }
 
         // The class name is a hash of the rule text, so the same colours give
         // the same class on every frame.
-        const prop = if (r.stroke_width > 0) "border-color" else "background";
+        const prop = if (stroked) "border-color" else "background";
         var hover_buf: [state_decl_len]u8 = undefined;
         var active_buf: [state_decl_len]u8 = undefined;
         const hover = if (r.hover_color) |h| stateDecl(&hover_buf, prop, h) else "";
@@ -192,6 +239,10 @@ const Builder = struct {
         hasher.update(hover);
         hasher.update("|");
         hasher.update(active);
+        if (shape.items.len > 0) {
+            hasher.update("|");
+            hasher.update(shape.items);
+        }
         const hash = hasher.final();
         const cls = try self.arena.print("pb-{x}", .{hash});
         std.debug.assert(cls.len <= class_len);
@@ -203,14 +254,15 @@ const Builder = struct {
         for (self.rules.items) |rule| {
             if (rule.hash == hash) return;
         }
+        var css: std.ArrayList(u8) = .empty;
+        if (shape.items.len > 0) try css.print(self.arena, ".{s}{{{s}}}", .{ cls, shape.items });
         // The page sets the base colour on the element, and an element style
         // wins over a rule that is not important. So a colour the tree draws
         // for a key press does not show while the pointer is over the element.
-        var css: std.ArrayList(u8) = .empty;
         if (hover.len > 0) try css.print(self.arena, ".{s}:hover{{{s} !important}}", .{ cls, hover });
         if (active.len > 0) try css.print(self.arena, ".{s}:active{{{s} !important}}", .{ cls, active });
         // A pointer cursor tells the visitor that the rectangle responds to a tap.
-        try css.print(self.arena, ".{s}{{cursor:pointer}}", .{cls});
+        if (interactive) try css.print(self.arena, ".{s}{{cursor:pointer}}", .{cls});
         try self.rules.append(self.arena, .{ .hash = hash, .css = css.items });
     }
 
@@ -960,4 +1012,101 @@ test "vdom: a font family comes from the font bytes, so two loads of one file sh
     // A literal, so a change in the hash or a target that hashes differently fails here.
     try std.testing.expectEqualStrings("pf-0b107d216918b3e5", fontFamily(&fam_a, &a));
     try std.testing.expectEqualStrings(fontFamily(&fam_a, &a), fontFamily(&fam_b, &b));
+}
+
+const test_stops = [_]display_list.GradientStop{
+    .{ .offset = 0, .color = geometry.Color.rgb(1, 0, 0) },
+    .{ .offset = 1, .color = geometry.Color.rgb(0, 0, 1) },
+};
+
+test "vdom: a gradient rrect is one div with a class whose rule has the linear gradient" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var list: display_list.DisplayList = .{};
+    defer list.deinit(gpa);
+    try list.append(gpa, .{ .rrect = .{
+        .rect = .{ .x = 10, .y = 20, .width = 30, .height = 40 },
+        .radius = 4,
+        .color = geometry.Color.rgb(0, 1, 0),
+        .gradient = .{ .stops = &test_stops },
+    } });
+    const tree = try testBuild(arena_state.allocator(), list);
+    try std.testing.expectEqual(@as(usize, 1), tree.root.children.len);
+    const node = tree.root.children[0];
+    // The color is not drawn, and an element style would hide the class rule.
+    try std.testing.expectEqualStrings("position:absolute;left:0.625rem;top:1.25rem;width:1.875rem;height:2.5rem;border-radius:0.25rem", node.style);
+    try std.testing.expectEqual(@as(usize, 1), node.attrs.len);
+    const cls = node.attrs[0].value;
+    try std.testing.expect(std.mem.startsWith(u8, cls, "pb-"));
+    try std.testing.expectEqual(@as(usize, 1), tree.rules.len);
+    var want: [160]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        try std.fmt.bufPrint(&want, ".{s}{{background-image:linear-gradient(180deg,rgba(255,0,0,1) 0%,rgba(0,0,255,1) 100%)}}", .{cls}),
+        tree.rules[0].css,
+    );
+}
+
+test "vdom: two equal gradients share a class and one rule, another angle gets its own" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var list: display_list.DisplayList = .{};
+    defer list.deinit(gpa);
+    const other_stops = test_stops;
+    try list.append(gpa, .{ .rrect = .{ .rect = .{ .x = 0, .y = 0, .width = 8, .height = 8 }, .radius = 0, .color = .{}, .gradient = .{ .stops = &test_stops } } });
+    try list.append(gpa, .{ .rrect = .{ .rect = .{ .x = 0, .y = 8, .width = 8, .height = 8 }, .radius = 0, .color = .{}, .gradient = .{ .stops = &other_stops } } });
+    try list.append(gpa, .{ .rrect = .{ .rect = .{ .x = 0, .y = 16, .width = 8, .height = 8 }, .radius = 0, .color = .{}, .gradient = .{ .angle = 90, .stops = &test_stops } } });
+    const tree = try testBuild(arena_state.allocator(), list);
+    const a = tree.root.children[0].attrs[0].value;
+    const b = tree.root.children[1].attrs[0].value;
+    const c = tree.root.children[2].attrs[0].value;
+    try std.testing.expectEqualStrings(a, b);
+    try std.testing.expect(!std.mem.eql(u8, a, c));
+    try std.testing.expectEqual(@as(usize, 2), tree.rules.len);
+    try std.testing.expect(std.mem.indexOf(u8, tree.rules[1].css, "linear-gradient(90deg,") != null);
+}
+
+test "vdom: corners write a four value border radius in the class rule and none in the style" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var list: display_list.DisplayList = .{};
+    defer list.deinit(gpa);
+    try list.append(gpa, .{ .rrect = .{
+        .rect = .{ .x = 0, .y = 0, .width = 32, .height = 32 },
+        .radius = 4,
+        .color = geometry.Color.rgb(1, 0, 0),
+        .corners = .{ .tl = 0, .tr = 2, .br = 4, .bl = 6 },
+        .hover_color = geometry.Color.rgb(0, 1, 0),
+    } });
+    const tree = try testBuild(arena_state.allocator(), list);
+    const node = tree.root.children[0];
+    try std.testing.expectEqualStrings("position:absolute;left:0;top:0;width:2rem;height:2rem;background:rgba(255,0,0,1)", node.style);
+    const cls = node.attrs[0].value;
+    var want: [192]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        try std.fmt.bufPrint(&want, ".{0s}{{border-radius:0 0.125rem 0.25rem 0.375rem}}.{0s}:hover{{background:rgba(0,255,0,1) !important}}.{0s}{{cursor:pointer}}", .{cls}),
+        tree.rules[0].css,
+    );
+}
+
+test "vdom: a stroke ignores the gradient and keeps its solid border" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var list: display_list.DisplayList = .{};
+    defer list.deinit(gpa);
+    try list.append(gpa, .{ .rrect = .{
+        .rect = .{ .x = 0, .y = 0, .width = 16, .height = 16 },
+        .radius = 0,
+        .color = geometry.Color.rgb(1, 0, 0),
+        .stroke_width = 2,
+        .gradient = .{ .stops = &test_stops },
+    } });
+    const tree = try testBuild(arena_state.allocator(), list);
+    const node = tree.root.children[0];
+    try std.testing.expect(std.mem.indexOf(u8, node.style, "border:0.125rem solid rgba(255,0,0,1)") != null);
+    try std.testing.expectEqual(@as(usize, 0), node.attrs.len);
+    try std.testing.expectEqual(@as(usize, 0), tree.rules.len);
 }

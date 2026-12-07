@@ -2,12 +2,28 @@ precision mediump float;
 varying vec2 vLocal;
 varying vec4 vParams;
 varying vec4 vColor;
+varying vec4 vCorners;
 float sdRoundedBox(vec2 p, vec2 b, float r) {
     vec2 q = abs(p) - b + vec2(r);
     return min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0))) - r;
 }
 void main() {
-    float d = sdRoundedBox(vLocal, vParams.xy, vParams.z);
+    // vCorners is tl, tr, br, bl. Local y points down, so y < 0 is the top.
+    float r;
+    if (vLocal.x < 0.0) {
+        if (vLocal.y < 0.0) {
+            r = vCorners.x;
+        } else {
+            r = vCorners.w;
+        }
+    } else {
+        if (vLocal.y < 0.0) {
+            r = vCorners.y;
+        } else {
+            r = vCorners.z;
+        }
+    }
+    float d = sdRoundedBox(vLocal, vParams.xy, r);
     float sw = vParams.w;
     float cov;
     if (sw > 0.0) {

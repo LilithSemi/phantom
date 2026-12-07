@@ -1437,3 +1437,40 @@ test "a Button with no name is still focusable by traversal, just not by name" {
     try std.testing.expect(h.focus.currentNode() != null);
     try std.testing.expect(h.focus.focusedId() == null);
 }
+
+test "Tier 2: a two stop gradient runs from edge to edge and corners round only where asked" {
+    const gpa = std.testing.allocator;
+    var t = try mount(gpa, (phantom.ColoredBox{ .color = phantom.Color.rgb(0, 0, 0) }).widget());
+    defer t.deinit();
+    t.viewport = .{ .width = 200, .height = 200 };
+    try t.pump();
+
+    const red = phantom.Color.rgb(1, 0, 0);
+    const blue = phantom.Color.rgb(0, 0, 1);
+    const green = phantom.Color.rgb(0, 1, 0);
+    const stops = [_]phantom.display_list.GradientStop{
+        .{ .offset = 0, .color = red },
+        .{ .offset = 1, .color = blue },
+    };
+    try t.canvas.fillRRectGradient(.{ .x = 10, .y = 10, .width = 80, .height = 180 }, 0, .{ .angle = 180, .stops = &stops });
+    try t.canvas.fillRRectGradient(.{ .x = 110, .y = 110, .width = 80, .height = 80 }, 0, .{ .angle = 90, .stops = &stops });
+    try t.canvas.fillRRectCorners(.{ .x = 110, .y = 10, .width = 80, .height = 80 }, .{ .tl = 0, .tr = 0, .br = 40, .bl = 0 }, green);
+
+    var r = try t.rasterize();
+    defer r.deinit();
+    // The target reads back with its rows inverted, see the image orientation golden.
+    const row = struct {
+        fn of(y: u32) u32 {
+            return 199 - y;
+        }
+    }.of;
+    const tol: u8 = 24;
+    try r.expectPixel(50, row(11), red, tol);
+    try r.expectPixel(50, row(188), blue, tol);
+    try r.expectPixel(50, row(100), phantom.Color.mix(red, blue, 0.5), tol);
+    try r.expectPixel(111, row(150), red, tol);
+    try r.expectPixel(188, row(150), blue, tol);
+    try r.expectPixel(111, row(11), green, tol);
+    try r.expectPixel(188, row(88), phantom.Color.rgb(0, 0, 0), tol);
+    try r.expectPixel(150, row(50), green, tol);
+}
