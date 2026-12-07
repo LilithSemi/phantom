@@ -16,6 +16,12 @@ const fs_src = @embedFile("../shaders/rrect.frag.glsl");
 const text_vs_src = @embedFile("../shaders/text.vert.glsl");
 const text_fs_src = @embedFile("../shaders/text.frag.glsl");
 const image_fs_src = @embedFile("../shaders/image.frag.glsl");
+const blur_vs_src = @embedFile("../shaders/blur.vert.glsl");
+const blur_fs_src = @embedFile("../shaders/blur.frag.glsl");
+const FaultSink = @import("../FaultSink.zig");
+
+/// The taps on each side of a blur pass. A wider blur spaces them out.
+const blur_taps: f32 = 7;
 
 /// tan(12 degrees): how far an italic glyph leans for each pixel above the baseline.
 const italic_slant: f32 = 0.2126;
@@ -68,6 +74,39 @@ fn attrOffset(name: []const u8) u32 {
     if (std.mem.eql(u8, name, "aParams")) return 16;
     if (std.mem.eql(u8, name, "aCorners")) return 48;
     return 32; // aColor
+}
+
+/// Blur vertex. It has its own pipeline because the rect vertex is at the
+/// 16 scalar input limit of the software driver. This one is at it too.
+const BVtx = extern struct {
+    x: f32,
+    y: f32,
+    u: f32,
+    v: f32,
+    lx: f32,
+    ly: f32,
+    // Half size of the mask, the sigma in taps and the taps on each side.
+    hx: f32,
+    hy: f32,
+    sigma: f32,
+    taps: f32,
+    // UV step of one tap.
+    su: f32,
+    sv: f32,
+    // Mask corner radii.
+    tl: f32,
+    tr: f32,
+    br: f32,
+    bl: f32,
+};
+
+fn blurAttrOffset(name: []const u8) u32 {
+    if (std.mem.eql(u8, name, "aPos")) return @offsetOf(BVtx, "x");
+    if (std.mem.eql(u8, name, "aUV")) return @offsetOf(BVtx, "u");
+    if (std.mem.eql(u8, name, "aLocal")) return @offsetOf(BVtx, "lx");
+    if (std.mem.eql(u8, name, "aBox")) return @offsetOf(BVtx, "hx");
+    if (std.mem.eql(u8, name, "aStep")) return @offsetOf(BVtx, "su");
+    return @offsetOf(BVtx, "tl"); // aCorners
 }
 
 fn textAttrOffset(name: []const u8) u32 {
@@ -188,6 +227,14 @@ const Batcher = struct {
         if (std.meta.eql(self.scissor, rect)) return;
         try self.flush();
         self.scissor = rect;
+    }
+
+    /// Forget the submitted geometry. The scissor stays for later draws.
+    fn reset(self: *Batcher) void {
+        std.debug.assert(self.open == null);
+        self.verts.clearRetainingCapacity();
+        self.tverts.clearRetainingCapacity();
+        self.draws.clearRetainingCapacity();
     }
 
     fn clipGeometry(self: *Batcher, viewport: geom.PhysicalSize, flip_y: bool) !void {
@@ -411,6 +458,18 @@ pub const PrismBackend = struct {
     image_pipeline: *hal.Pipeline,
     image_sampler_binding: u32,
     image_textures: std.AutoHashMapUnmanaged(usize, *hal.Resource) = .empty,
+    blur_vs: *hal.ShaderModule,
+    blur_fs: *hal.ShaderModule,
+    /// Writes a horizontal pass into a texture without blending.
+    blur_pass_pipeline: *hal.Pipeline,
+    /// Blends the vertical pass onto the target.
+    blur_pipeline: *hal.Pipeline,
+    blur_sampler_binding: u32,
+    /// Blur behind a `backdrop_blur`. When false, or after the target could
+    /// not be read back, only its tint is drawn.
+    blur: bool = true,
+    /// Gets `blur_unsupported` once when the target cannot be read back.
+    sink: ?*FaultSink = null,
     /// Flip Y in the clip-space transform. A GL framebuffer is bottom-left origin,
     /// the same `glReadPixels` convention whether it is on screen or an offscreen
     /// image target: there is no origin difference between the two to key off of.
@@ -520,6 +579,43 @@ pub const PrismBackend = struct {
 
         const image_sampler_binding: u32 = if (image_cfs.samplers.len > 0) image_cfs.samplers[0].binding else 2;
 
+        var blur_cvs = try prism.glsl.compileForStageWithLayout(gpa, blur_vs_src, .vertex);
+        defer blur_cvs.deinit(gpa);
+        var blur_cfs = try prism.glsl.compileForStageWithLayout(gpa, blur_fs_src, .fragment);
+        defer blur_cfs.deinit(gpa);
+        const blur_vs = try device.createShaderModule(.{ .stage = .vertex, .code = blur_cvs.spirv });
+        errdefer device.destroyShaderModule(blur_vs);
+        const blur_fs = try device.createShaderModule(.{ .stage = .fragment, .code = blur_cfs.spirv });
+        errdefer device.destroyShaderModule(blur_fs);
+        var blur_attrs: [8]hal.VertexAttribute = undefined;
+        std.debug.assert(blur_cvs.attributes.len <= blur_attrs.len);
+        for (blur_cvs.attributes, 0..) |a, i| {
+            blur_attrs[i] = .{ .location = a.location, .format = attrFormat(a.components), .offset = blurAttrOffset(a.name) };
+        }
+        const blur_layout: hal.VertexLayout = .{ .stride = @sizeOf(BVtx), .attributes = blur_attrs[0..blur_cvs.attributes.len] };
+        const blur_pass_pipeline = try device.createPipeline(.{
+            .vertex = blur_vs,
+            .fragment = blur_fs,
+            .vertex_layout = blur_layout,
+            .color_format = .rgba8_unorm,
+        });
+        errdefer device.destroyPipeline(blur_pass_pipeline);
+        const blur_pipeline = try device.createPipeline(.{
+            .vertex = blur_vs,
+            .fragment = blur_fs,
+            .vertex_layout = blur_layout,
+            .color_format = .rgba8_unorm,
+            .blend = .{
+                .enable = true,
+                .src_color = .src_alpha,
+                .dst_color = .one_minus_src_alpha,
+                .src_alpha = .one,
+                .dst_alpha = .one_minus_src_alpha,
+            },
+        });
+        errdefer device.destroyPipeline(blur_pipeline);
+        const blur_sampler_binding: u32 = if (blur_cfs.samplers.len > 0) blur_cfs.samplers[0].binding else 2;
+
         var atlas = try GlyphAtlas.init(device, gpa);
         errdefer atlas.deinit(gpa);
 
@@ -537,6 +633,11 @@ pub const PrismBackend = struct {
             .image_fs = image_fs,
             .image_pipeline = image_pipeline,
             .image_sampler_binding = image_sampler_binding,
+            .blur_vs = blur_vs,
+            .blur_fs = blur_fs,
+            .blur_pass_pipeline = blur_pass_pipeline,
+            .blur_pipeline = blur_pipeline,
+            .blur_sampler_binding = blur_sampler_binding,
         };
     }
 
@@ -547,6 +648,10 @@ pub const PrismBackend = struct {
             self.device.destroyResource(tex.*);
         }
         self.image_textures.deinit(self.gpa);
+        self.device.destroyPipeline(self.blur_pipeline);
+        self.device.destroyPipeline(self.blur_pass_pipeline);
+        self.device.destroyShaderModule(self.blur_fs);
+        self.device.destroyShaderModule(self.blur_vs);
         self.device.destroyPipeline(self.image_pipeline);
         self.device.destroyShaderModule(self.image_fs);
         self.atlas.deinit(self.gpa);
@@ -649,6 +754,8 @@ pub const PrismBackend = struct {
     pub fn render(self: *PrismBackend, ctx: prism.Context, target: *hal.Resource, viewport: geom.PhysicalSize, list: dl.DisplayList, bg: geom.Color) !void {
         var batch = Batcher{ .gpa = self.gpa };
         defer batch.deinit();
+        // The first submit clears the target. A blur submits the draws before it.
+        var clear: ?geom.Color = bg;
 
         var cur_off = geom.PhysicalOffset.zero;
         const Region = struct {
@@ -686,6 +793,20 @@ pub const PrismBackend = struct {
             .shadow => |s| {
                 try batch.begin(.rect);
                 try appendShadowQuad(&batch.verts, self.gpa, s, viewport, self.flip_y, cur_off);
+            },
+            .backdrop_blur => |b| {
+                if (self.blur and b.sigma > 0) {
+                    try self.submitBatch(ctx, target, viewport, &batch, clear);
+                    clear = null;
+                    if (!try self.drawBlur(ctx, target, viewport, b, cur_off, batch.scissor)) {
+                        self.blur = false;
+                        if (self.sink) |sink| sink.report(.blur_unsupported, "the render target cannot be read back, so a backdrop blur draws only its tint");
+                    }
+                }
+                if (b.tint.a > 0) {
+                    try batch.begin(.rect);
+                    try appendQuad(&batch.verts, self.gpa, .{ .rect = b.rect, .radius = b.radius, .color = b.tint, .corners = b.corners }, viewport, self.flip_y, cur_off);
+                }
             },
             .image => |img_prim| {
                 const img: *image_mod.Image = @ptrCast(@alignCast(img_prim.image));
@@ -851,7 +972,15 @@ pub const PrismBackend = struct {
                 try self.appendCoverageQuad(&batch, entry, ix, iy, ic.color, viewport, 0, 0);
             },
         };
+        try self.submitBatch(ctx, target, viewport, &batch, clear);
+    }
+
+    /// Submit the draws in `batch` and empty it. A `clear` color fills the
+    /// target first.
+    fn submitBatch(self: *PrismBackend, ctx: prism.Context, target: *hal.Resource, viewport: geom.PhysicalSize, batch: *Batcher, clear: ?geom.Color) !void {
         try batch.flush();
+        if (clear == null and batch.draws.items.len == 0) return;
+        defer batch.reset();
         try batch.clipGeometry(viewport, self.flip_y);
 
         // A fresh vertex buffer per frame, destroyed after submit below. This assumes
@@ -882,7 +1011,7 @@ pub const PrismBackend = struct {
         const cb = try ctx.beginCommands();
         defer cb.deinit();
         try cb.setRenderTarget(target);
-        try cb.clear(.{ .r = bg.r, .g = bg.g, .b = bg.b, .a = bg.a });
+        if (clear) |bg| try cb.clear(.{ .r = bg.r, .g = bg.g, .b = bg.b, .a = bg.a });
 
         // The command stream keeps pipeline, texture and vertex-buffer state between
         // draws, so re-bind only when one of them changes. Two draws split apart purely
@@ -933,6 +1062,104 @@ pub const PrismBackend = struct {
             try cb.draw(d.count, d.start);
         }
 
+        try ctx.submit(cb);
+    }
+
+    /// Blur the target behind `b` in two passes. The region behind the box,
+    /// grown by the blur reach, is read back into a texture. The horizontal
+    /// pass writes a second texture and the vertical pass blends it onto the
+    /// target inside the rounded box. Returns false when the target cannot be
+    /// read back.
+    fn drawBlur(self: *PrismBackend, ctx: prism.Context, target: *hal.Resource, viewport: geom.PhysicalSize, b: dl.BackdropBlur, off: geom.PhysicalOffset, scissor: ?hal.ScissorRect) !bool {
+        const reach = 3 * b.sigma;
+        const taps = @min(blur_taps, @ceil(reach));
+        const step = @max(1, reach / blur_taps);
+        const x = b.rect.x - off.x;
+        const y = b.rect.y - off.y;
+        const x0 = std.math.clamp(@floor(x - reach), 0, viewport.width);
+        const y0 = std.math.clamp(@floor(y - reach), 0, viewport.height);
+        const x1 = std.math.clamp(@ceil(x + b.rect.width + reach), x0, viewport.width);
+        const y1 = std.math.clamp(@ceil(y + b.rect.height + reach), y0, viewport.height);
+        if (!std.math.isFinite(x0 + x1 + y0 + y1) or x1 - x0 < 1 or y1 - y0 < 1) return true;
+
+        const vw: usize = @intFromFloat(viewport.width);
+        const vh: usize = @intFromFloat(viewport.height);
+        const px = self.device.mapResource(target) catch return false;
+        if (px.len < vw * vh * 4) return false;
+
+        const sx: usize = @intFromFloat(x0);
+        const sy: usize = @intFromFloat(y0);
+        const sw: u32 = @intFromFloat(x1 - x0);
+        const sh: u32 = @intFromFloat(y1 - y0);
+        const src = try self.device.createResource(.{ .image = .{ .width = sw, .height = sh, .format = .rgba8_unorm, .usage = .{ .sampled = true } } });
+        defer self.device.destroyResource(src);
+        const src_px = try self.device.mapResource(src);
+        // Texture row 0 is the top of the region. A target that is not flipped
+        // keeps its top row last.
+        const row_len = @as(usize, sw) * 4;
+        for (0..sh) |j| {
+            const row = if (self.flip_y) sy + j else vh - 1 - (sy + j);
+            @memcpy(src_px[j * row_len ..][0..row_len], px[(row * vw + sx) * 4 ..][0..row_len]);
+        }
+        self.device.flushMappedImage(src);
+        const mid = try self.device.createResource(.{ .image = .{ .width = sw, .height = sh, .format = .rgba8_unorm, .usage = .{ .sampled = true, .render_target = true } } });
+        defer self.device.destroyResource(mid);
+
+        const fw: f32 = @floatFromInt(sw);
+        const fh: f32 = @floatFromInt(sh);
+        const sigma = b.sigma / step;
+        var verts: std.ArrayList(BVtx) = .empty;
+        defer verts.deinit(self.gpa);
+        // The horizontal pass covers all of `mid`. Clip y -1 writes its row 0.
+        const pass = [4]BVtx{
+            .{ .x = -1, .y = -1, .u = 0, .v = 0, .lx = 0, .ly = 0, .hx = 1, .hy = 1, .sigma = sigma, .taps = taps, .su = step / fw, .sv = 0, .tl = 0, .tr = 0, .br = 0, .bl = 0 },
+            .{ .x = 1, .y = -1, .u = 1, .v = 0, .lx = 0, .ly = 0, .hx = 1, .hy = 1, .sigma = sigma, .taps = taps, .su = step / fw, .sv = 0, .tl = 0, .tr = 0, .br = 0, .bl = 0 },
+            .{ .x = 1, .y = 1, .u = 1, .v = 1, .lx = 0, .ly = 0, .hx = 1, .hy = 1, .sigma = sigma, .taps = taps, .su = step / fw, .sv = 0, .tl = 0, .tr = 0, .br = 0, .bl = 0 },
+            .{ .x = -1, .y = 1, .u = 0, .v = 1, .lx = 0, .ly = 0, .hx = 1, .hy = 1, .sigma = sigma, .taps = taps, .su = step / fw, .sv = 0, .tl = 0, .tr = 0, .br = 0, .bl = 0 },
+        };
+        const idx = [6]usize{ 0, 1, 2, 0, 2, 3 };
+        for (idx) |i| try verts.append(self.gpa, pass[i]);
+
+        const hx = b.rect.width / 2;
+        const hy = b.rect.height / 2;
+        const k = b.corners orelse dl.CornerRadii{ .tl = b.radius, .tr = b.radius, .br = b.radius, .bl = b.radius };
+        const local = [4][2]f32{ .{ -hx, -hy }, .{ hx, -hy }, .{ hx, hy }, .{ -hx, hy } };
+        var quad: [6]BVtx = undefined;
+        for (&quad, idx) |*out, i| {
+            const px_x = x + hx + local[i][0];
+            const px_y = y + hy + local[i][1];
+            const clip = toClip(px_x, px_y, viewport, self.flip_y);
+            out.* = .{ .x = clip[0], .y = clip[1], .u = (px_x - x0) / fw, .v = (px_y - y0) / fh, .lx = local[i][0], .ly = local[i][1], .hx = hx, .hy = hy, .sigma = sigma, .taps = taps, .su = 0, .sv = step / fh, .tl = k.tl, .tr = k.tr, .br = k.br, .bl = k.bl };
+        }
+        try appendClipped(BVtx, self.gpa, &verts, &quad, scissor, viewport, self.flip_y);
+        const count: u32 = @intCast(verts.items.len - 6);
+        if (count == 0) return true;
+
+        const bytes = std.mem.sliceAsBytes(verts.items);
+        const vbuf = try self.device.createResource(.{ .buffer = .{ .size = bytes.len, .usage = .{ .vertex = true } } });
+        defer self.device.destroyResource(vbuf);
+        @memcpy(try self.device.mapResource(vbuf), bytes);
+
+        try self.blurPass(ctx, mid, src, self.blur_pass_pipeline, vbuf, 6, 0);
+        try self.blurPass(ctx, target, mid, self.blur_pipeline, vbuf, count, 6);
+        return true;
+    }
+
+    fn blurPass(self: *PrismBackend, ctx: prism.Context, target: *hal.Resource, texture: *hal.Resource, pipeline: *hal.Pipeline, vbuf: *hal.Resource, count: u32, first: u32) !void {
+        const cb = try ctx.beginCommands();
+        defer cb.deinit();
+        try cb.setRenderTarget(target);
+        try cb.bindPipeline(pipeline);
+        try cb.bindTexture(.{
+            .binding = self.blur_sampler_binding,
+            .image = texture,
+            .filter = .linear,
+            .min_filter = .linear,
+            .address_u = .clamp_to_edge,
+            .address_v = .clamp_to_edge,
+        });
+        try cb.bindVertexBuffer(vbuf);
+        try cb.draw(count, first);
         try ctx.submit(cb);
     }
 };
@@ -1613,4 +1840,100 @@ test "the two spellings of one mark draw the same thing" {
     const small = try renderOneCodepoint(gpa, sel.device, &font, '\u{25B8}');
     defer gpa.free(small);
     try std.testing.expectEqualSlices(u8, large, small);
+}
+
+/// Renders a black left half and a white right half on a 64 by 32 target, with
+/// a backdrop blur over the middle of the edge, and gives back the pixels.
+fn renderBlurOverEdge(gpa: std.mem.Allocator, dev: prism.Device, backend: *PrismBackend, target: *hal.Resource, tint: geom.Color) ![]u8 {
+    const ctx = try dev.createContext();
+    defer ctx.deinit();
+    var list = dl.DisplayList{};
+    defer list.deinit(gpa);
+    try list.append(gpa, .{ .rrect = .{ .rect = .{ .x = 32, .y = 0, .width = 32, .height = 32 }, .radius = 0, .color = geom.Color.rgb(1, 1, 1) } });
+    try list.append(gpa, .{ .backdrop_blur = .{ .rect = .{ .x = 16, .y = 8, .width = 32, .height = 16 }, .radius = 4, .sigma = 4, .tint = tint } });
+    try backend.render(ctx, target, .{ .width = 64, .height = 32 }, list, geom.Color.rgb(0, 0, 0));
+    return dev.mapResource(target);
+}
+
+test "a backdrop blur smooths a hard edge inside its rect and leaves the outside unchanged" {
+    const gpa = std.testing.allocator;
+    try requireRaster(gpa, std.testing.io);
+    const sel = prism.drivers.createBestDevice(gpa, std.testing.io) orelse return error.NoPrismDevice;
+    defer sel.device.deinit();
+    const dev = sel.device;
+    var backend = try PrismBackend.init(dev, gpa);
+    defer backend.deinit();
+    const target = try dev.createResource(.{ .image = .{ .width = 64, .height = 32, .format = .rgba8_unorm, .usage = .{ .render_target = true } } });
+    defer dev.destroyResource(target);
+
+    const px = try renderBlurOverEdge(gpa, dev, &backend, target, .{ .r = 0, .g = 0, .b = 0, .a = 0 });
+    // Rows read back inverted. Row 16 is in the rect and row 2 is above it.
+    const inside = 31 - 16;
+    var levels: std.StaticBitSet(256) = .empty;
+    for (16..48) |x| {
+        const v = px[(inside * 64 + x) * 4];
+        levels.set(v);
+        try std.testing.expectEqual(v, px[(inside * 64 + x) * 4 + 1]);
+    }
+    try std.testing.expect(levels.count() >= 4);
+    try std.testing.expect(px[(inside * 64 + 30) * 4] > 0);
+    try std.testing.expect(px[(inside * 64 + 33) * 4] < 255);
+    const above = 31 - 2;
+    try std.testing.expectEqual(@as(u8, 0), px[(above * 64 + 31) * 4]);
+    try std.testing.expectEqual(@as(u8, 255), px[(above * 64 + 32) * 4]);
+    try std.testing.expectEqual(@as(u8, 0), px[(inside * 64 + 8) * 4]);
+    try std.testing.expectEqual(@as(u8, 255), px[(inside * 64 + 56) * 4]);
+}
+
+test "with the blur pass off a backdrop blur draws its tint" {
+    const gpa = std.testing.allocator;
+    try requireRaster(gpa, std.testing.io);
+    const sel = prism.drivers.createBestDevice(gpa, std.testing.io) orelse return error.NoPrismDevice;
+    defer sel.device.deinit();
+    const dev = sel.device;
+    var backend = try PrismBackend.init(dev, gpa);
+    defer backend.deinit();
+    backend.blur = false;
+    const target = try dev.createResource(.{ .image = .{ .width = 64, .height = 32, .format = .rgba8_unorm, .usage = .{ .render_target = true } } });
+    defer dev.destroyResource(target);
+
+    const px = try renderBlurOverEdge(gpa, dev, &backend, target, geom.Color.rgb(1, 0, 0));
+    const inside = 31 - 16;
+    for ([_]usize{ 20, 31, 32, 44 }) |x| {
+        try std.testing.expectEqual(@as(u8, 255), px[(inside * 64 + x) * 4]);
+        try std.testing.expectEqual(@as(u8, 0), px[(inside * 64 + x) * 4 + 1]);
+    }
+    try std.testing.expectEqual(@as(u8, 255), px[(inside * 64 + 56) * 4 + 1]);
+}
+
+test "a backdrop blur masks each corner by its own radius" {
+    const gpa = std.testing.allocator;
+    try requireRaster(gpa, std.testing.io);
+    const sel = prism.drivers.createBestDevice(gpa, std.testing.io) orelse return error.NoPrismDevice;
+    defer sel.device.deinit();
+    const dev = sel.device;
+    var backend = try PrismBackend.init(dev, gpa);
+    defer backend.deinit();
+    const target = try dev.createResource(.{ .image = .{ .width = 64, .height = 32, .format = .rgba8_unorm, .usage = .{ .render_target = true } } });
+    defer dev.destroyResource(target);
+    const ctx = try dev.createContext();
+    defer ctx.deinit();
+
+    // White from x 20, so the blur brings grey to x 17 where the box covers it.
+    var list = dl.DisplayList{};
+    defer list.deinit(gpa);
+    try list.append(gpa, .{ .rrect = .{ .rect = .{ .x = 20, .y = 0, .width = 44, .height = 32 }, .radius = 0, .color = geom.Color.rgb(1, 1, 1) } });
+    try list.append(gpa, .{ .backdrop_blur = .{
+        .rect = .{ .x = 16, .y = 8, .width = 32, .height = 16 },
+        .radius = 8,
+        .sigma = 4,
+        .tint = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+        .corners = .{ .tl = 8, .tr = 0, .br = 0, .bl = 0 },
+    } });
+    try backend.render(ctx, target, .{ .width = 64, .height = 32 }, list, geom.Color.rgb(0, 0, 0));
+    const px = try dev.mapResource(target);
+    // Rows read back inverted. The round top left corner leaves (17, 9) black,
+    // and the square bottom left corner blurs (17, 22).
+    try std.testing.expectEqual(@as(u8, 0), px[((31 - 9) * 64 + 17) * 4]);
+    try std.testing.expect(px[((31 - 22) * 64 + 17) * 4] > 0);
 }

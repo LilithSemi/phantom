@@ -38,6 +38,9 @@ pub const FaultCode = enum {
     /// so the web backend did not adopt it. The body is cleared and built
     /// again.
     hydrate_mismatch,
+    /// The GPU backend cannot read back its target, so a backdrop blur draws
+    /// only its tint.
+    blur_unsupported,
 };
 
 pub const Fault = struct {

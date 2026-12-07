@@ -102,6 +102,7 @@ pub const Status = enum {
             .location_too_long,
             .region_overflow,
             .hydrate_mismatch,
+            .blur_unsupported,
             => false,
         };
     }

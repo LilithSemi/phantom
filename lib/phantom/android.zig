@@ -559,6 +559,7 @@ pub const Session = struct {
         self.renderer = try phantom.backend.PrismBackend.init(self.host.device, gpa);
         errdefer self.renderer.deinit();
         self.renderer.flip_y = true;
+        self.renderer.sink = &self.sink;
         return self;
     }
 

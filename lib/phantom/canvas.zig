@@ -86,6 +86,15 @@ pub const Canvas = struct {
         try self.list.append(self.gpa, .{ .shadow = shadow });
     }
 
+    /// Blur what is drawn behind `b.rect`. Call this before the surface is
+    /// drawn. The opacity also scales the sigma, so a fade softens the blur.
+    pub fn drawBackdropBlur(self: *Canvas, b: dl.BackdropBlur) !void {
+        var blur = b;
+        blur.sigma = b.sigma * self.opacity;
+        blur.tint = self.tint(b.tint);
+        try self.list.append(self.gpa, .{ .backdrop_blur = blur });
+    }
+
     /// Draw the shadows of `level` for a surface at `rect`. Call this before
     /// the surface is drawn. `scale` turns the logical specs into physical px.
     /// A theme with outlines gets a ring just outside `rect` in place of shadows.
@@ -300,6 +309,22 @@ test "drawShadow records the shadow with its color tinted by the opacity" {
     try std.testing.expectEqual(@as(f32, 1), s.spread);
     try std.testing.expectEqual(@as(f32, 2), s.offset.y);
     try std.testing.expectApproxEqAbs(@as(f32, 0.2), s.color.a, 0.0001);
+}
+
+test "drawBackdropBlur scales the tint alpha and the sigma by the opacity" {
+    var c = Canvas.init(std.testing.allocator);
+    defer c.deinit();
+    c.opacity = 0.5;
+    try c.drawBackdropBlur(.{
+        .rect = .{ .x = 4, .y = 4, .width = 20, .height = 10 },
+        .radius = 3,
+        .sigma = 12,
+        .tint = .{ .r = 1, .g = 1, .b = 1, .a = 0.4 },
+    });
+    const b = c.list.primitives.items[0].backdrop_blur;
+    try std.testing.expectEqual(@as(f32, 6), b.sigma);
+    try std.testing.expectEqual(@as(f32, 3), b.radius);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.2), b.tint.a, 0.0001);
 }
 
 fn testTheme(palette: theme.Palette) theme.ThemeData {

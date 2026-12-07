@@ -81,6 +81,18 @@ pub const Shadow = struct {
     color: geom.Color,
 };
 
+/// Blurs what is drawn behind `rect` with a gaussian of `sigma` physical px,
+/// clipped to the rounded box, then fills the box with `tint`. A backend that
+/// cannot blur only fills the box with `tint`.
+pub const BackdropBlur = struct {
+    rect: geom.PhysicalRect,
+    radius: f32,
+    sigma: f32,
+    tint: geom.Color,
+    /// Radii for each corner in place of `radius`. The character grid ignores them.
+    corners: ?CornerRadii = null,
+};
+
 /// A single positioned glyph within a laid-out text run. `x`/`y` are baseline-
 /// relative offsets from the run's `origin`, in device pixels.
 pub const PositionedGlyph = struct { cp: u21, x: f32, y: f32 };
@@ -196,6 +208,7 @@ pub const IconPrimitive = struct {
 pub const Primitive = union(enum) {
     rrect: RRect,
     shadow: Shadow,
+    backdrop_blur: BackdropBlur,
     text: TextRun,
     push_scroll: ScrollRegion,
     pop_scroll: void,
@@ -223,6 +236,7 @@ pub fn primitiveEql(a: Primitive, b: Primitive) bool {
     return switch (a) {
         .rrect => |x| x.eql(b.rrect),
         .shadow => |x| std.meta.eql(x, b.shadow),
+        .backdrop_blur => |x| std.meta.eql(x, b.backdrop_blur),
         .text => |x| t: {
             const y = b.text;
             break :t x.font == y.font and
@@ -632,5 +646,25 @@ test "a shadow that changes its blur is a difference" {
     try std.testing.expect(!try snap.differs(gpa, list));
 
     list.primitives.items[0].shadow.blur = 9;
+    try std.testing.expect(try snap.differs(gpa, list));
+}
+
+test "a backdrop blur that changes its sigma is a difference" {
+    const gpa = std.testing.allocator;
+    var snap: Snapshot = .{};
+    defer snap.deinit(gpa);
+
+    var list: DisplayList = .{};
+    defer list.deinit(gpa);
+    try list.append(gpa, .{ .backdrop_blur = .{
+        .rect = .{ .x = 0, .y = 0, .width = 10, .height = 10 },
+        .radius = 2,
+        .sigma = 6,
+        .tint = .{ .r = 1, .g = 1, .b = 1, .a = 0.2 },
+    } });
+    try std.testing.expect(try snap.differs(gpa, list));
+    try std.testing.expect(!try snap.differs(gpa, list));
+
+    list.primitives.items[0].backdrop_blur.sigma = 7;
     try std.testing.expect(try snap.differs(gpa, list));
 }

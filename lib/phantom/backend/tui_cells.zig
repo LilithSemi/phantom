@@ -403,6 +403,13 @@ pub fn render(grid: *CellGrid, list: DisplayList, ctx: Ctx) !void {
             },
             // A cell cannot show a soft edge, see `Shadow`.
             .shadow => {},
+            // A cell cannot blur, so only the tint fills the box.
+            .backdrop_blur => |b| paintFill(grid, .{
+                .rect = translateRect(b.rect, offset),
+                .radius = b.radius,
+                .color = b.tint,
+                .corners = b.corners,
+            }, ctx),
             // GPU-owned client buffers cannot be sampled by a character grid.
             .texture => {},
             .icon => |p| {
@@ -1310,4 +1317,32 @@ test "a shadow does not change what the grid draws" {
     try render(&shaded, list, .{ .cell_w = 8, .cell_h = 16 });
 
     for (plain.back, shaded.back) |a, b| try std.testing.expect(a.eql(b));
+}
+
+test "a backdrop blur fills its box with the tint, as a filled rect does" {
+    const gpa = std.testing.allocator;
+    var filled = try CellGrid.init(gpa, 6, 6);
+    defer filled.deinit();
+    var blurred = try CellGrid.init(gpa, 6, 6);
+    defer blurred.deinit();
+    filled.clear(.{ .r = 0, .g = 0, .b = 0 });
+    blurred.clear(.{ .r = 0, .g = 0, .b = 0 });
+
+    const rect: geom.PhysicalRect = .{ .x = 8, .y = 16, .width = 24, .height = 32 };
+    const tint = geom.Color.rgb(0.2, 0.4, 0.6);
+    var list: DisplayList = .{};
+    defer list.deinit(gpa);
+    try list.append(gpa, .{ .rrect = .{ .rect = rect, .radius = 0, .color = tint } });
+    try render(&filled, list, .{ .cell_w = 8, .cell_h = 16 });
+
+    list.clear();
+    try list.append(gpa, .{ .backdrop_blur = .{ .rect = rect, .radius = 0, .sigma = 8, .tint = tint } });
+    try render(&blurred, list, .{ .cell_w = 8, .cell_h = 16 });
+
+    var painted = false;
+    for (filled.back, blurred.back) |a, b| {
+        try std.testing.expect(a.eql(b));
+        if (!a.eql(filled.back[0])) painted = true;
+    }
+    try std.testing.expect(painted);
 }

@@ -291,6 +291,10 @@ pub const ThemeData = struct {
     radius: f32,
     /// Opacity of a panel drawn over the wallpaper. 0 is invisible, 1 is opaque.
     surface_alpha: f32,
+    /// Sigma in logical units of the blur behind an overlay surface. 0 turns
+    /// the blur off. Set it only with see-through surfaces: the GPU backend
+    /// reads back the frame for each blur.
+    surface_blur: f32 = 0,
     /// Show elevation with an outline in place of shadows.
     elevation_outline: bool = false,
 
@@ -630,6 +634,7 @@ test "defaultTheme accents with blue_light and carries the Aurora shape" {
     try std.testing.expectEqual(hex("#7dcfff"), data.accent);
     try std.testing.expectEqual(@as(f32, 18), data.radius);
     try std.testing.expectEqual(@as(f32, 0.72), data.surface_alpha);
+    try std.testing.expectEqual(@as(f32, 0), data.surface_blur);
 }
 
 test "surface_alpha stays inside the 0 to 1 range the compositor blends with" {

@@ -274,6 +274,25 @@ const Builder = struct {
         var abuf: [8]u8 = undefined;
         const style = try self.arena.print("position:absolute;left:{f};top:{f};width:{f};height:{f};border-radius:{f}", .{ dom.rem(s.rect.x - o.x), dom.rem(s.rect.y - o.y), dom.rem(s.rect.width), dom.rem(s.rect.height), dom.rem(s.radius) });
         const decl = try self.arena.print("box-shadow:{f} {f} {f} {f} rgba({d},{d},{d},{s});pointer-events:none", .{ dom.rem(s.offset.x), dom.rem(s.offset.y), dom.rem(s.blur), dom.rem(s.spread), dom.ch(s.color.r), dom.ch(s.color.g), dom.ch(s.color.b), dom.alpha(&abuf, s.color.a) });
+        try self.ruleDiv(style, decl);
+    }
+
+    /// A div of the rect size that blurs what is behind it and fills with the
+    /// tint. The div lets pointer events through to what is under it.
+    fn backdropBlur(self: *Builder, b: display_list.BackdropBlur) !void {
+        const o = self.offset();
+        var abuf: [8]u8 = undefined;
+        // Corners go in the class rule, as an rrect puts them.
+        const radius = if (b.corners != null) "" else try self.arena.print(";border-radius:{f}", .{dom.rem(b.radius)});
+        const style = try self.arena.print("position:absolute;left:{f};top:{f};width:{f};height:{f}{s}", .{ dom.rem(b.rect.x - o.x), dom.rem(b.rect.y - o.y), dom.rem(b.rect.width), dom.rem(b.rect.height), radius });
+        const corners = if (b.corners) |k| try self.arena.print("border-radius:{f} {f} {f} {f};", .{ dom.rem(k.tl), dom.rem(k.tr), dom.rem(k.br), dom.rem(k.bl) }) else "";
+        const sigma = dom.rem(b.sigma);
+        const decl = try self.arena.print("{s}backdrop-filter:blur({f});-webkit-backdrop-filter:blur({f});background:rgba({d},{d},{d},{s});pointer-events:none", .{ corners, sigma, sigma, dom.ch(b.tint.r), dom.ch(b.tint.g), dom.ch(b.tint.b), dom.alpha(&abuf, b.tint.a) });
+        try self.ruleDiv(style, decl);
+    }
+
+    /// A div with `style` and a class whose rule holds `decl`.
+    fn ruleDiv(self: *Builder, style: []const u8, decl: []const u8) !void {
         const hash = std.hash.Wyhash.hash(0, decl);
         const cls = try self.arena.print("pb-{x}", .{hash});
         std.debug.assert(cls.len <= class_len);
@@ -679,6 +698,7 @@ pub fn build(arena: std.mem.Allocator, list: display_list.DisplayList, viewport:
     for (list.primitives.items) |p| switch (p) {
         .rrect => |r| try b.rrect(r),
         .shadow => |s| try b.shadow(s),
+        .backdrop_blur => |blur| try b.backdropBlur(blur),
         .image => |img| try b.image(img),
         // A hosted client texture has no representation in a browser build.
         .texture => {},
@@ -1190,4 +1210,51 @@ test "vdom: equal shadows share one rule, and offset, blur, spread and color eac
         for (kids[0..i]) |b| try std.testing.expect(!std.mem.eql(u8, a.attrs[0].value, b.attrs[0].value));
     }
     try std.testing.expectEqual(@as(usize, 5), tree.rules.len);
+}
+
+test "vdom: a backdrop blur is a div with the blur and the tint in its class rule" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var list: display_list.DisplayList = .{};
+    defer list.deinit(gpa);
+    try list.append(gpa, .{ .backdrop_blur = .{
+        .rect = .{ .x = 16, .y = 32, .width = 64, .height = 48 },
+        .radius = 8,
+        .sigma = 12,
+        .tint = .{ .r = 1, .g = 1, .b = 1, .a = 0.2 },
+    } });
+    const tree = try testBuild(arena_state.allocator(), list);
+    const node = tree.root.children[0];
+    try std.testing.expectEqualStrings("position:absolute;left:1rem;top:2rem;width:4rem;height:3rem;border-radius:0.5rem", node.style);
+    const cls = node.attrs[0].value;
+    try std.testing.expectEqual(@as(usize, 1), tree.rules.len);
+    var want: [192]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        try std.fmt.bufPrint(&want, ".{s}{{backdrop-filter:blur(0.75rem);-webkit-backdrop-filter:blur(0.75rem);background:rgba(255,255,255,0.2);pointer-events:none}}", .{cls}),
+        tree.rules[0].css,
+    );
+}
+
+test "vdom: a backdrop blur with corners puts them in its class rule" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var list: display_list.DisplayList = .{};
+    defer list.deinit(gpa);
+    try list.append(gpa, .{ .backdrop_blur = .{
+        .rect = .{ .x = 16, .y = 32, .width = 64, .height = 48 },
+        .radius = 8,
+        .sigma = 12,
+        .tint = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+        .corners = .{ .tl = 0, .tr = 8, .br = 8, .bl = 0 },
+    } });
+    const tree = try testBuild(arena_state.allocator(), list);
+    const node = tree.root.children[0];
+    try std.testing.expectEqualStrings("position:absolute;left:1rem;top:2rem;width:4rem;height:3rem", node.style);
+    var want: [192]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        try std.fmt.bufPrint(&want, ".{s}{{border-radius:0 0.5rem 0.5rem 0;backdrop-filter:blur(0.75rem);-webkit-backdrop-filter:blur(0.75rem);background:rgba(0,0,0,0);pointer-events:none}}", .{node.attrs[0].value}),
+        tree.rules[0].css,
+    );
 }

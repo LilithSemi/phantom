@@ -1210,6 +1210,7 @@ pub const TextField = struct {
                     .color = theme.color(.surface_high),
                     .radius = theme.shape.l,
                     .elevation = .e3,
+                    .blur = theme.surface_blur,
                     .child = b.new(phantom.Padding{ .insets = .all(8), .child = menu.widget() }).widget(),
                 }).widget(),
             }).widget();

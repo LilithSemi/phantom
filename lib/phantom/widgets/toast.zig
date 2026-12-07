@@ -143,6 +143,7 @@ pub const Toast = struct {
                     .color = theme.color(.surface_high),
                     .radius = theme.shape.m,
                     .elevation = .e2,
+                    .blur = theme.surface_blur,
                     .child = b.new(phantom.Padding{ .insets = .symmetric(12, 8), .child = content }).widget(),
                 }).widget(),
             }).widget();
@@ -232,14 +233,18 @@ test "Toast sits on surface_high with the e2 shadows" {
     try h.pump();
     const theme = phantom.theme.defaultTheme(h.owner);
     var shadows: usize = 0;
+    var blurs: usize = 0;
     var filled = false;
     for (h.canvas.list.primitives.items) |p| switch (p) {
         .shadow => shadows += 1,
+        .backdrop_blur => blurs += 1,
         .rrect => |r| if (std.meta.eql(r.color, theme.color(.surface_high))) {
             filled = true;
         },
         else => {},
     };
     try std.testing.expectEqual(@as(usize, 2), shadows);
+    // The default theme leaves surface_blur at 0.
+    try std.testing.expectEqual(@as(usize, 0), blurs);
     try std.testing.expect(filled);
 }

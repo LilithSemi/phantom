@@ -29,6 +29,7 @@ const RenderDecoratedBox = struct {
     shadows: [2]?phantom.theme.ShadowSpec = .{ null, null },
     ring: ?geom.Color = null,
     scale: f32 = 1,
+    blur: f32 = 0, // logical
 
     fn layoutFn(base: *RenderObject, c: layout.BoxConstraints) geom.PhysicalSize {
         const self: *RenderDecoratedBox = @fieldParentPtr("base", base);
@@ -43,6 +44,13 @@ const RenderDecoratedBox = struct {
         const self: *RenderDecoratedBox = @fieldParentPtr("base", base);
         const rect = geom.PhysicalRect.fromOriginSize(offset, base.size);
         if (self.shadows[0] != null or self.shadows[1] != null or self.ring != null) try cv.drawShadowPair(rect, self.physical_radius, self.shadows, self.ring, self.scale);
+        if (self.blur > 0) try cv.drawBackdropBlur(.{
+            .rect = rect,
+            .radius = if (self.physical_corners) |k| @max(k.tl, k.tr, k.br, k.bl) else self.physical_radius,
+            .sigma = self.blur * self.scale,
+            .tint = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+            .corners = self.physical_corners,
+        });
         const gradient: ?dl.Gradient = if (self.gradient_angle) |angle| .{ .angle = angle, .stops = &self.gradient_stops } else null;
         if (gradient != null or self.color != null) try cv.drawRRect(.{
             .rect = rect,
@@ -93,6 +101,8 @@ pub const DecoratedBox = struct {
     hover_color: ?geom.Color = null,
     /// Shadows drawn under the fill. `e0` draws none.
     elevation: phantom.theme.Elevation = .e0,
+    /// Logical sigma of a blur behind the box. 0 draws none.
+    blur: f32 = 0,
     child: Widget,
 
     const vtable = Widget.VTable{ .mount = mount, .update = update };
@@ -126,6 +136,7 @@ pub const DecoratedBox = struct {
             .border_color = self.border_color,
             .border_width = self.border_width,
             .corners = self.corners,
+            .blur = self.blur,
         };
         ro.hover_color = self.hover_color;
         ro.setGradient(self.gradient);
@@ -156,6 +167,7 @@ pub const DecoratedBox = struct {
         ro.border_color = self.border_color;
         ro.border_width = self.border_width;
         ro.corners = self.corners;
+        ro.blur = self.blur;
         ro.hover_color = self.hover_color;
         ro.setGradient(self.gradient);
         self.applyElevation(ro, el.parent, bctx);
@@ -323,4 +335,33 @@ test "DecoratedBox draws its elevation shadows before the fill" {
     try std.testing.expectEqual(@as(f32, 8), prims[0].shadow.radius);
     try std.testing.expectEqual(@as(f32, 8), prims[1].shadow.radius);
     try std.testing.expectEqual(phantom.Color.rgb(0, 0, 1), prims[2].rrect.color);
+}
+
+test "DecoratedBox with a blur draws it after the shadows and before the fill" {
+    const gpa = std.testing.allocator;
+    var sink = phantom.FaultSink{};
+    var owner = phantom.BuildOwner{ .gpa = gpa, .sink = &sink };
+    defer owner.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var bctx = phantom.BuildContext{ .arena = arena.allocator(), .owner = &owner };
+
+    const box = phantom.ColoredBox{ .color = phantom.Color.rgb(1, 0, 0), .radius = 0 };
+    var db = DecoratedBox{ .color = phantom.Color.rgb(0, 0, 1), .radius = 4, .elevation = .e3, .blur = 12, .child = box.widget() };
+    const el = try db.widget().mount(&bctx, null);
+    defer el.deinit(gpa);
+    _ = el.render_object.?.layout(layout.BoxConstraints.tightScaled(.{ .width = 80, .height = 40 }, 2));
+    var canvas = phantom.Canvas.init(gpa);
+    defer canvas.deinit();
+    try el.render_object.?.paint(&canvas, phantom.PhysicalOffset.zero);
+
+    const prims = canvas.list.primitives.items;
+    try std.testing.expectEqual(@as(usize, 5), prims.len);
+    try std.testing.expect(prims[1] == .shadow);
+    const blur = prims[2].backdrop_blur;
+    try std.testing.expectEqual(@as(f32, 24), blur.sigma);
+    try std.testing.expectEqual(@as(f32, 8), blur.radius);
+    try std.testing.expectEqual(el.render_object.?.size.width, blur.rect.width);
+    try std.testing.expectEqual(@as(f32, 0), blur.tint.a);
+    try std.testing.expectEqual(phantom.Color.rgb(0, 0, 1), prims[3].rrect.color);
 }

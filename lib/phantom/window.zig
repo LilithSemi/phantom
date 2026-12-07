@@ -444,6 +444,7 @@ pub const Session = struct {
 
         self.canvas = phantom.Canvas.init(gpa);
         self.canvas.sink = &self.sink;
+        self.backend.sink = &self.sink;
         errdefer self.canvas.deinit();
 
         self.dispatcher = .{};

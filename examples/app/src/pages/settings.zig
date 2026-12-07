@@ -178,6 +178,7 @@ fn panel(b: *phantom.BuildContext, width: f32, child: phantom.Widget) phantom.Wi
             .color = theme.color(.surface_high),
             .radius = theme.shape.l,
             .elevation = .e3,
+            .blur = theme.surface_blur,
             .child = b.new(phantom.Padding{ .insets = .all(16), .child = child }).widget(),
         }).widget(),
     }).widget();

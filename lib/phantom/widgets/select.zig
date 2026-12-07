@@ -167,6 +167,7 @@ pub const Select = struct {
                     .color = theme.color(.surface_high),
                     .elevation = .e3,
                     .radius = theme.shape.l,
+                    .blur = theme.surface_blur,
                     .child = b.new(phantom.Padding{
                         .insets = .all(16),
                         .child = b.new(phantom.ScrollView{
@@ -259,4 +260,65 @@ test "Select separates focused options from the committed value and restores the
     try std.testing.expectEqual(@as(usize, 1), state.changes);
     try std.testing.expectEqualStrings("Weekly", h.owner.announcement.message);
     try std.testing.expectEqualStrings("frequency", h.focus.focusedId() orelse return error.FocusWasNotRestored);
+}
+
+/// Opens a Select under `data`, or the default theme when null, and counts
+/// the backdrop blurs of the frame.
+fn openMenuBlurs(data: ?*const phantom.theme.ThemeData) !usize {
+    const Fixture = struct {
+        pub const State = struct {
+            base: phantom.StateBase = .{},
+
+            fn changed(_: *anyopaque, _: usize) void {}
+
+            pub fn build(self: *@This(), b: *phantom.BuildContext) !phantom.Widget {
+                return b.new(Select{
+                    .id = "frequency",
+                    .label = "Frequency",
+                    .options = &.{ .{ .label = "Daily" }, .{ .label = "Weekly" } },
+                    .selected = 0,
+                    .on_changed = changed,
+                    .ctx = self,
+                }).widget();
+            }
+        };
+    };
+    const config: Fixture = .{};
+    const select = phantom.StatefulWidget(Fixture, &config);
+    var themed: phantom.Theme = undefined;
+    const root = if (data) |d| blk: {
+        themed = .{ .data = d, .child = select };
+        break :blk themed.widget();
+    } else select;
+    var h = try phantom.testing.mount(std.testing.allocator, root);
+    defer h.deinit();
+    try h.collectFocus();
+    try std.testing.expect(h.focus.focusById("frequency"));
+    try std.testing.expect(h.focus.dispatch(.{ .keysym = .down }));
+    try h.pump();
+    var blurs: usize = 0;
+    var menu = false;
+    const surface = (data orelse phantom.theme.defaultTheme(h.owner)).color(.surface_high);
+    for (h.canvas.list.primitives.items) |p| switch (p) {
+        .backdrop_blur => blurs += 1,
+        .rrect => |r| if (std.meta.eql(r.color, surface)) {
+            menu = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(menu);
+    return blurs;
+}
+
+test "the default theme draws no backdrop blur behind an open Select menu" {
+    try std.testing.expectEqual(@as(usize, 0), try openMenuBlurs(null));
+}
+
+test "a theme with surface_blur draws one backdrop blur behind an open Select menu" {
+    var sink = phantom.FaultSink{};
+    var owner = phantom.BuildOwner{ .gpa = std.testing.allocator, .sink = &sink };
+    defer owner.deinit();
+    var custom = phantom.theme.defaultTheme(&owner).*;
+    custom.surface_blur = 12;
+    try std.testing.expectEqual(@as(usize, 1), try openMenuBlurs(&custom));
 }

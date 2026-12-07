@@ -219,6 +219,7 @@ pub const NavigationScaffold = struct {
                     .color = theme.color(.surface_low),
                     .corners = .{ .tl = 0, .tr = theme.shape.l, .br = theme.shape.l, .bl = 0 },
                     .elevation = .e3,
+                    .blur = theme.surface_blur,
                     .child = b.new(phantom.Padding{
                         .insets = .{ .left = safe.left, .top = safe.top, .bottom = safe.bottom },
                         .child = navigation,
@@ -356,8 +357,10 @@ test "the compact drawer is surface_low with round right corners and e3 shadows"
     const theme = phantom.theme.defaultTheme(h.owner);
     var found = false;
     var shadows: usize = 0;
+    var blurs: usize = 0;
     for (h.canvas.list.primitives.items) |p| switch (p) {
         .shadow => shadows += 1,
+        .backdrop_blur => blurs += 1,
         .rrect => |r| if (r.corners) |c| {
             found = true;
             try std.testing.expectEqual(theme.color(.surface_low), r.color);
@@ -368,4 +371,45 @@ test "the compact drawer is surface_low with round right corners and e3 shadows"
     };
     try std.testing.expect(found);
     try std.testing.expectEqual(@as(usize, 2), shadows);
+    try std.testing.expectEqual(@as(usize, 0), blurs);
+}
+
+test "with surface_blur the compact drawer blurs behind it with its own corners" {
+    const buildBox = struct {
+        fn build(_: ?*anyopaque, b: *BuildContext) Widget {
+            return b.new(phantom.ColoredBox{ .color = phantom.Color.rgb(0.1, 0.1, 0.1) }).widget();
+        }
+    }.build;
+    var sink = phantom.FaultSink{};
+    var owner = phantom.BuildOwner{ .gpa = std.testing.allocator, .sink = &sink };
+    defer owner.deinit();
+    var custom = phantom.theme.defaultTheme(&owner).*;
+    custom.surface_blur = 12;
+    var scaffold = NavigationScaffold{
+        .body = .{ .build = buildBox },
+        .navigation = .{ .build = buildBox },
+        .title = .{ .build = buildBox },
+    };
+    var media = phantom.MediaQueryData{ .size = .{ .width = 360, .height = 640 }, .dpr = 1 };
+    var query = phantom.MediaQuery{ .data = &media, .child = scaffold.widget() };
+    var themed = phantom.Theme{ .data = &custom, .child = query.widget() };
+    var h = try phantom.testing.mount(std.testing.allocator, themed.widget());
+    defer h.deinit();
+    h.viewport = media.size;
+    try h.pump();
+    h.tapAt(.{ .x = 24, .y = 24 });
+    try h.pump();
+    h.owner.scheduler.tick(0);
+    h.owner.scheduler.tick(std.time.ns_per_s);
+    try h.pump();
+    var blurs: usize = 0;
+    for (h.canvas.list.primitives.items) |p| switch (p) {
+        .backdrop_blur => |blur| {
+            blurs += 1;
+            const want: phantom.display_list.CornerRadii = .{ .tl = 0, .tr = custom.shape.l, .br = custom.shape.l, .bl = 0 };
+            try std.testing.expectEqual(@as(?phantom.display_list.CornerRadii, want), blur.corners);
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 1), blurs);
 }

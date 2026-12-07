@@ -236,6 +236,7 @@ pub const AdaptiveToolbar = struct {
                         .color = theme.color(.surface_high),
                         .radius = theme.shape.l,
                         .elevation = .e3,
+                        .blur = theme.surface_blur,
                         .child = b.new(phantom.Padding{
                             .insets = .all(10),
                             .child = b.new(phantom.ScrollView{
