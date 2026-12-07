@@ -1001,14 +1001,8 @@ pub fn build(b: *std.Build) void {
         .@"gpu-drivers" = gpu_drivers,
     });
 
-    const prism_dep = b.dependency("prism", .{
-        .target = target,
-        .optimize = optimize,
-        .drivers = gpu_drivers,
-    });
-
     phantom.addImport("lattice", lattice_dep.module("lattice"));
-    phantom.addImport("prism", prism_dep.module("prism"));
+    phantom.addImport("prism", lattice_dep.module("lattice").import_table.get("prism").?);
     if (target.result.os.tag == .linux and !target.result.abi.isAndroid()) {
         phantom.addImport("wayland", lattice_dep.module("lattice").import_table.get("wayland").?);
         const dbus_dep = b.dependency("dbus", .{
