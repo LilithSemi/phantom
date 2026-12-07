@@ -135,6 +135,28 @@ pub const ColorRoles = struct {
     validation_error: ?Color = null,
     scrollbar_thumb: ?Color = null,
     scrollbar_track: ?Color = null,
+    primary: ?Color = null,
+    on_primary: ?Color = null,
+    primary_container: ?Color = null,
+    on_primary_container: ?Color = null,
+    secondary: ?Color = null,
+    on_secondary: ?Color = null,
+    secondary_container: ?Color = null,
+    on_secondary_container: ?Color = null,
+    tertiary: ?Color = null,
+    on_tertiary: ?Color = null,
+    tertiary_container: ?Color = null,
+    on_tertiary_container: ?Color = null,
+    error_color: ?Color = null,
+    on_error: ?Color = null,
+    error_container: ?Color = null,
+    on_error_container: ?Color = null,
+    surface_low: ?Color = null,
+    surface_high: ?Color = null,
+    on_surface: ?Color = null,
+    on_surface_variant: ?Color = null,
+    outline: ?Color = null,
+    outline_variant: ?Color = null,
 };
 
 /// Logical font sizes for common text roles. Body text uses ThemeData.text_size.
@@ -144,10 +166,68 @@ pub const Typography = struct {
     section_title: f32 = 17,
     label: f32 = 17,
     caption: f32 = 16,
+    display: f32 = 48,
+    headline: f32 = 28,
+    title: f32 = 20,
+    body: f32 = 17,
 };
 
+/// Corner radii in logical units, from square to a full pill.
+pub const Shape = struct {
+    none: f32 = 0,
+    xs: f32 = 4,
+    s: f32 = 8,
+    m: f32 = 16,
+    l: f32 = 28,
+    full: f32 = 9999,
+};
+
+pub const Spacing = struct {
+    xs: f32 = 4,
+    s: f32 = 8,
+    m: f32 = 12,
+    l: f32 = 16,
+    xl: f32 = 24,
+    xxl: f32 = 32,
+};
+
+/// Which elevation layer a surface sits on. `Surface` provides it to descendants.
+pub const SurfaceLevel = enum { background, container, container_high };
+
+pub const State = struct {
+    hovered: bool = false,
+    pressed: bool = false,
+    focused: bool = false,
+    disabled: bool = false,
+};
+
+/// Fill for a control in `state`. `on` is the content color drawn over `base`.
+pub fn stateFill(base: Color, on: Color, state: State) Color {
+    if (state.disabled) {
+        var faded = base;
+        faded.a = 0.12;
+        return faded;
+    }
+    if (state.pressed) return Color.mix(base, on, 0.10);
+    if (state.focused) return Color.mix(base, on, 0.10);
+    if (state.hovered) return Color.mix(base, on, 0.08);
+    return base;
+}
+
+pub fn stateContent(on: Color, state: State) Color {
+    var result = on;
+    if (state.disabled) result.a = 0.38;
+    return result;
+}
+
+fn onColor(c: Color) Color {
+    const black = Color.rgb(0, 0, 0);
+    const white = Color.rgb(1, 1, 1);
+    return if (c.contrastRatio(black) >= c.contrastRatio(white)) black else white;
+}
+
 pub const ControlStyle = struct {
-    radius: f32 = 8,
+    radius: f32 = (Shape{}).s,
     focus_width: f32 = 2,
 };
 
@@ -167,6 +247,8 @@ pub const ThemeData = struct {
     typography: Typography = .{},
     controls: ControlStyle = .{},
     motion: MotionStyle = .{},
+    shape: Shape = .{},
+    spacing: Spacing = .{},
     heading_font: *Font,
     body_font: *Font,
     body_bold_font: *Font,
@@ -198,18 +280,67 @@ pub const ThemeData = struct {
             .validation_error => self.colors.red,
             .scrollbar_thumb => self.colors.fg_muted,
             .scrollbar_track => self.colors.bg_dark,
+            .primary => self.accent,
+            .on_primary => onColor(self.color(.primary)),
+            .primary_container => self.container(self.color(.primary)),
+            .on_primary_container => onColor(self.color(.primary_container)),
+            .secondary => Color.mix(self.accent, self.colors.fg_muted, 0.5),
+            .on_secondary => onColor(self.color(.secondary)),
+            .secondary_container => self.container(self.color(.secondary)),
+            .on_secondary_container => onColor(self.color(.secondary_container)),
+            .tertiary => self.colors.purple,
+            .on_tertiary => onColor(self.color(.tertiary)),
+            .tertiary_container => self.container(self.color(.tertiary)),
+            .on_tertiary_container => onColor(self.color(.tertiary_container)),
+            .error_color => self.colors.red,
+            .on_error => onColor(self.color(.error_color)),
+            .error_container => self.container(self.color(.error_color)),
+            .on_error_container => onColor(self.color(.error_container)),
+            .surface_low => self.colors.bg_dark,
+            .surface_high => Color.mix(self.colors.bg_medium, self.colors.fg, 0.06),
+            .on_surface => self.colors.fg,
+            .on_surface_variant => self.colors.fg_muted,
+            .outline => self.colors.fg_dim,
+            .outline_variant => Color.mix(self.colors.fg_dim, self.colors.bg, 0.5),
+        };
+    }
+
+    /// A tinted fill for `base`, lighter than `base` on a light background.
+    fn container(self: *const ThemeData, base: Color) Color {
+        const light = onColor(self.colors.bg).r == 0;
+        return Color.mix(base, self.colors.bg, if (light) 0.85 else 0.78);
+    }
+
+    /// The fill a control takes while the pointer is over it.
+    pub fn hoverFill(self: *const ThemeData, base: Color, on: Color) Color {
+        _ = self;
+        return stateFill(base, on, .{ .hovered = true });
+    }
+
+    /// The fill a control takes while pressed.
+    pub fn activeFill(self: *const ThemeData, base: Color, on: Color) Color {
+        _ = self;
+        return stateFill(base, on, .{ .pressed = true });
+    }
+
+    /// Fill for the surface layer the current element sits on.
+    pub fn surfaceFill(self: *const ThemeData, level: SurfaceLevel) Color {
+        return switch (level) {
+            .background => self.colors.bg,
+            .container => self.color(.surface),
+            .container_high => self.color(.surface_high),
         };
     }
 
     /// Use an opaque accent for primary actions and focus outlines.
     pub fn withAccent(self: ThemeData, accent: Color) ThemeData {
         var result = self;
-        const black = Color.rgb(0, 0, 0);
-        const white = Color.rgb(1, 1, 1);
         result.accent = accent;
         result.roles.focus = accent;
         result.roles.primary_action = accent;
-        result.roles.on_primary_action = if (accent.contrastRatio(black) >= accent.contrastRatio(white)) black else white;
+        result.roles.on_primary_action = onColor(accent);
+        result.roles.primary = accent;
+        result.roles.on_primary = onColor(accent);
         return result;
     }
 
@@ -308,6 +439,12 @@ pub const Theme = struct {
     /// built-in default (instance-owned via the BuildOwner).
     pub fn of(bctx: *BuildContext) *const ThemeData {
         return inheritedOf(bctx.element, ThemeData) orelse defaultTheme(bctx.owner);
+    }
+
+    /// The fill for the nearest `Surface` level, or the background without one.
+    pub fn surfaceFill(bctx: *BuildContext) Color {
+        const level = inheritedOf(bctx.element, SurfaceLevel) orelse &SurfaceLevel.background;
+        return of(bctx).surfaceFill(level.*);
     }
 
     fn mount(ptr: *const anyopaque, bctx: *BuildContext, parent: ?*Element) anyerror!*Element {
@@ -497,4 +634,117 @@ test "bg_medium sits between bg and bg_dark" {
     const c = ColorScheme.tokyoNight();
     try std.testing.expect(c.bg_dark.r < c.bg.r);
     try std.testing.expect(c.bg.r < c.bg_medium.r);
+}
+
+fn themeFor(owner: *BuildOwner, palette: Palette) ThemeData {
+    return defaultTheme(owner).*.withPalette(palette);
+}
+
+test "every on role keeps 4.5 contrast against its role in each palette" {
+    var sink = FaultSink{};
+    var owner = BuildOwner{ .gpa = std.testing.allocator, .sink = &sink };
+    defer owner.deinit();
+    const palettes = [_]Palette{ .dark, .light, .high_contrast };
+    inline for (palettes) |palette| {
+        const t = themeFor(&owner, palette);
+        inline for (.{
+            .{ .primary, .on_primary, .primary_container, .on_primary_container },
+            .{ .secondary, .on_secondary, .secondary_container, .on_secondary_container },
+            .{ .tertiary, .on_tertiary, .tertiary_container, .on_tertiary_container },
+            .{ .error_color, .on_error, .error_container, .on_error_container },
+        }) |set| {
+            try std.testing.expect(t.color(set[1]).contrastRatio(t.color(set[0])) >= 4.5);
+            try std.testing.expect(t.color(set[3]).contrastRatio(t.color(set[2])) >= 4.5);
+        }
+    }
+}
+
+test "derived roles follow the accent and the palette" {
+    var sink = FaultSink{};
+    var owner = BuildOwner{ .gpa = std.testing.allocator, .sink = &sink };
+    defer owner.deinit();
+    const t = themeFor(&owner, .dark);
+    try std.testing.expectEqual(t.accent, t.color(.primary));
+    try std.testing.expectEqual(Color.mix(t.accent, t.colors.fg_muted, 0.5), t.color(.secondary));
+    try std.testing.expectEqual(t.colors.purple, t.color(.tertiary));
+    try std.testing.expectEqual(t.colors.red, t.color(.error_color));
+    try std.testing.expectEqual(t.colors.bg_dark, t.color(.surface_low));
+    try std.testing.expectEqual(Color.mix(t.colors.bg_medium, t.colors.fg, 0.06), t.color(.surface_high));
+    try std.testing.expectEqual(t.colors.fg, t.color(.on_surface));
+    try std.testing.expectEqual(t.colors.fg_muted, t.color(.on_surface_variant));
+    try std.testing.expectEqual(t.colors.fg_dim, t.color(.outline));
+    try std.testing.expectEqual(Color.mix(t.colors.fg_dim, t.colors.bg, 0.5), t.color(.outline_variant));
+    try std.testing.expectEqual(Color.mix(t.accent, t.colors.bg, 0.78), t.color(.primary_container));
+    const light = themeFor(&owner, .light);
+    try std.testing.expectEqual(Color.mix(light.color(.primary), light.colors.bg, 0.85), light.color(.primary_container));
+}
+
+test "a role override beats the derived default" {
+    var sink = FaultSink{};
+    var owner = BuildOwner{ .gpa = std.testing.allocator, .sink = &sink };
+    defer owner.deinit();
+    var t = themeFor(&owner, .dark);
+    t.roles.tertiary = hex("#123456");
+    try std.testing.expectEqual(hex("#123456"), t.color(.tertiary));
+}
+
+test "withAccent sets primary and on_primary and keeps focus and primary_action" {
+    var sink = FaultSink{};
+    var owner = BuildOwner{ .gpa = std.testing.allocator, .sink = &sink };
+    defer owner.deinit();
+    const accent = hex("#e0af68");
+    const t = themeFor(&owner, .dark).withAccent(accent);
+    try std.testing.expectEqual(accent, t.roles.primary.?);
+    try std.testing.expectEqual(accent, t.roles.focus.?);
+    try std.testing.expectEqual(accent, t.roles.primary_action.?);
+    try std.testing.expectEqual(t.roles.on_primary_action.?, t.roles.on_primary.?);
+    const back = t.withPalette(.light);
+    try std.testing.expect(back.roles.primary == null);
+    try std.testing.expect(back.roles.on_primary == null);
+}
+
+test "shape, spacing and type scale defaults" {
+    const shape = Shape{};
+    try std.testing.expectEqual(@as(f32, 0), shape.none);
+    try std.testing.expectEqual(@as(f32, 4), shape.xs);
+    try std.testing.expectEqual(@as(f32, 8), shape.s);
+    try std.testing.expectEqual(@as(f32, 16), shape.m);
+    try std.testing.expectEqual(@as(f32, 28), shape.l);
+    try std.testing.expectEqual(@as(f32, 9999), shape.full);
+    try std.testing.expectEqual((ControlStyle{}).radius, shape.s);
+    const spacing = Spacing{};
+    try std.testing.expectEqual(@as(f32, 4), spacing.xs);
+    try std.testing.expectEqual(@as(f32, 12), spacing.m);
+    try std.testing.expectEqual(@as(f32, 32), spacing.xxl);
+    const type_scale = Typography{};
+    try std.testing.expectEqual(@as(f32, 48), type_scale.display);
+    try std.testing.expectEqual(@as(f32, 28), type_scale.headline);
+    try std.testing.expectEqual(@as(f32, 20), type_scale.title);
+    try std.testing.expectEqual(@as(f32, 17), type_scale.body);
+}
+
+test "state layers" {
+    const base = hex("#102030");
+    const on = hex("#f0e0d0");
+    try std.testing.expectEqual(base, stateFill(base, on, .{}));
+    try std.testing.expectEqual(Color.mix(base, on, 0.08), stateFill(base, on, .{ .hovered = true }));
+    try std.testing.expectEqual(Color.mix(base, on, 0.10), stateFill(base, on, .{ .pressed = true }));
+    try std.testing.expectEqual(Color.mix(base, on, 0.10), stateFill(base, on, .{ .focused = true }));
+    try std.testing.expectEqual(Color.mix(base, on, 0.10), stateFill(base, on, .{ .hovered = true, .pressed = true }));
+    const off = stateFill(base, on, .{ .disabled = true, .hovered = true });
+    try std.testing.expectEqual(@as(f32, 0.12), off.a);
+    try std.testing.expectEqual(base.r, off.r);
+    try std.testing.expectEqual(@as(f32, 1), stateContent(on, .{}).a);
+    try std.testing.expectEqual(@as(f32, 0.38), stateContent(on, .{ .disabled = true }).a);
+}
+
+test "hoverFill and activeFill match the state table" {
+    var sink = FaultSink{};
+    var owner = BuildOwner{ .gpa = std.testing.allocator, .sink = &sink };
+    defer owner.deinit();
+    const t = themeFor(&owner, .dark);
+    const base = t.colors.blue;
+    const on = t.colors.bg_dark;
+    try std.testing.expectEqual(stateFill(base, on, .{ .hovered = true }), t.hoverFill(base, on));
+    try std.testing.expectEqual(stateFill(base, on, .{ .pressed = true }), t.activeFill(base, on));
 }

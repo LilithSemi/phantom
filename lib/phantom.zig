@@ -263,6 +263,11 @@ pub const Typography = theme.Typography;
 pub const ControlStyle = theme.ControlStyle;
 pub const MotionStyle = theme.MotionStyle;
 pub const ColorScheme = theme.ColorScheme;
+pub const Shape = theme.Shape;
+pub const Spacing = theme.Spacing;
+pub const SurfaceLevel = theme.SurfaceLevel;
+pub const State = theme.State;
+pub const Surface = @import("phantom/widgets/surface.zig").Surface;
 
 pub const router = @import("phantom/router.zig");
 pub const Router = router.Router;
@@ -364,6 +369,7 @@ test {
     _ = @import("phantom/text/markdown.zig");
     _ = @import("phantom/widgets/text.zig");
     _ = @import("phantom/theme.zig");
+    _ = @import("phantom/widgets/surface.zig");
     _ = @import("phantom/view.zig");
     _ = @import("phantom/widgets/media_query.zig");
     _ = @import("phantom/widgets/flex.zig");
