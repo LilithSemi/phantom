@@ -42,7 +42,7 @@ const RenderButton = struct {
     focus_width: f32 = 0,
     radius: f32,
     /// Inherited by the label and icon below the button.
-    content: theme_mod.ContentColor = .{ .color = .{} },
+    content: theme_mod.ContentColor = .{ .color = .{}, .wrap = true },
     border_width: f32,
     physical_radius: f32 = 0,
     physical_border: f32 = 0,
@@ -1073,4 +1073,53 @@ test "a primary_action override alone gets a readable on color" {
     try std.testing.expectEqual(geom.Color.rgb(0, 0, 0), theme.onPrimaryFill());
     theme.roles.on_primary_action = geom.Color.rgb(1, 0, 0);
     try std.testing.expectEqual(geom.Color.rgb(1, 0, 0), theme.onPrimaryFill());
+}
+
+fn textRuns(list: phantom.display_list.DisplayList) usize {
+    var n: usize = 0;
+    for (list.primitives.items) |p| switch (p) {
+        .text => n += 1,
+        else => {},
+    };
+    return n;
+}
+
+fn rightmostGlyph(list: phantom.display_list.DisplayList) f32 {
+    var right: f32 = 0;
+    for (list.primitives.items) |p| switch (p) {
+        .text => |t| for (t.glyphs) |g| {
+            right = @max(right, t.origin.x + g.x);
+        },
+        else => {},
+    };
+    return right;
+}
+
+test "a long Button label wraps inside a 224 wide rail and the box stays inside the rail" {
+    const gpa = std.testing.allocator;
+    const label = phantom.Text{ .text = "New client-hosted session" };
+    const button = Button{ .variant = .secondary, .padding = phantom.LogicalEdgeInsets.symmetric(12, 8), .child = label.widget() };
+    const rail = phantom.SizedBox{
+        .width = 224,
+        .child = phantom.Column(.{ .children = &.{button.widget()} }).widget(),
+    };
+    var h = try testing.mount(gpa, rail.widget());
+    defer h.deinit();
+    h.viewport = .{ .width = 224, .height = 200 };
+    try h.pump();
+    const rr = firstRRect(h.canvas.list) orelse return error.NoRRect;
+    try std.testing.expect(rr.rect.x + rr.rect.width <= 224);
+    try std.testing.expect(textRuns(h.canvas.list) > 1);
+    try std.testing.expect(rightmostGlyph(h.canvas.list) <= 224 - 12);
+}
+
+test "a short Button label stays on one line" {
+    const gpa = std.testing.allocator;
+    const label = phantom.Text{ .text = "Plan" };
+    const button = Button{ .variant = .secondary, .child = label.widget() };
+    var h = try testing.mount(gpa, button.widget());
+    defer h.deinit();
+    h.viewport = .{ .width = 224, .height = 200 };
+    try h.pump();
+    try std.testing.expectEqual(@as(usize, 1), textRuns(h.canvas.list));
 }

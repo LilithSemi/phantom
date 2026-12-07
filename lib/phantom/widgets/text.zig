@@ -141,12 +141,13 @@ pub const Text = struct {
 
     // Resolve font/size/color from an optional parent element chain or the owner default theme.
     // Explicit fields on Text always win; null fields fall back to the theme.
-    fn resolve(self: *const Text, parent: ?*Element, bctx: *phantom.BuildContext) struct { font: *Font, size: f32, color: geom.Color } {
+    fn resolve(self: *const Text, parent: ?*Element, bctx: *phantom.BuildContext) struct { font: *Font, size: f32, color: geom.Color, wrap: bool } {
         const td = phantom.inheritedOf(parent, theme_mod.ThemeData) orelse theme_mod.defaultTheme(bctx.owner);
         return .{
             .font = self.font orelse td.body_font,
             .size = self.size orelse td.text_size,
             .color = self.color orelse if (phantom.inheritedOf(parent, theme_mod.ContentColor)) |content| content.color else td.text_color,
+            .wrap = self.wrap or if (phantom.inheritedOf(parent, theme_mod.ContentColor)) |content| content.wrap else false,
         };
     }
 
@@ -175,7 +176,7 @@ pub const Text = struct {
             .text = text_copy,
             .size = r.size,
             .color = r.color,
-            .wrap = self.wrap,
+            .wrap = r.wrap,
             .text_metrics = &bctx.owner.text_metrics,
         };
         ro.installHeading(self.heading_level);
@@ -208,7 +209,7 @@ pub const Text = struct {
         ro.font = r.font;
         ro.size = r.size;
         ro.color = r.color;
-        ro.wrap = self.wrap;
+        ro.wrap = r.wrap;
         // Dropped rather than re-laid out here: the next layout rebuilds it,
         // and it cannot be rebuilt now because the constraints are not known.
         if (ro.para) |*p| {

@@ -258,8 +258,9 @@ fn onColor(c: Color) Color {
 }
 
 /// Default color for text and icons inside a control. A Text or Icon with its
-/// own color ignores it.
-pub const ContentColor = struct { color: Color };
+/// own color ignores it. A control sets `wrap` so its label breaks to the
+/// control width instead of running past it.
+pub const ContentColor = struct { color: Color, wrap: bool = false };
 
 pub const ControlStyle = struct {
     radius: f32 = (Shape{}).s,
