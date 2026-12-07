@@ -123,7 +123,8 @@ pub const Toast = struct {
             if (s.label.text) |label| {
                 var buffer: [64]u8 = undefined;
                 const button = b.new(phantom.Button{
-                    .variant = .secondary,
+                    .variant = .text,
+                    .radius = theme.shape.full,
                     .id = try b.arena.dupe(u8, s.actionId(&buffer)),
                     .on_tap = invoke,
                     .ctx = s,
@@ -139,10 +140,9 @@ pub const Toast = struct {
             }
             return b.new(phantom.Listener{
                 .child = b.new(phantom.DecoratedBox{
-                    .color = theme.color(.surface),
-                    .radius = theme.controls.radius,
-                    .border_color = theme.color(.border),
-                    .border_width = 1,
+                    .color = theme.color(.surface_high),
+                    .radius = theme.shape.m,
+                    .elevation = .e2,
                     .child = b.new(phantom.Padding{ .insets = .symmetric(12, 8), .child = content }).widget(),
                 }).widget(),
             }).widget();
@@ -219,4 +219,27 @@ test "Toast preserves its remaining time while hovered or focused and announces 
     scheduler.tick(700 * ms);
     try std.testing.expectEqual(@as(usize, 2), fixture.dismissals);
     try h.expectNoFaults();
+}
+
+test "Toast sits on surface_high with the e2 shadows" {
+    const Noop = struct {
+        fn dismiss(_: *anyopaque) void {}
+    };
+    var ctx: u8 = 0;
+    var toast: Toast = .{ .message = "Saved", .on_dismiss = Noop.dismiss, .ctx = &ctx };
+    var h = try phantom.testing.mount(std.testing.allocator, toast.widget());
+    defer h.deinit();
+    try h.pump();
+    const theme = phantom.theme.defaultTheme(h.owner);
+    var shadows: usize = 0;
+    var filled = false;
+    for (h.canvas.list.primitives.items) |p| switch (p) {
+        .shadow => shadows += 1,
+        .rrect => |r| if (std.meta.eql(r.color, theme.color(.surface_high))) {
+            filled = true;
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 2), shadows);
+    try std.testing.expect(filled);
 }

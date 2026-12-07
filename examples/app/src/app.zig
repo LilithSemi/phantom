@@ -291,7 +291,7 @@ fn shellBackground(b: *phantom.BuildContext, comptime selected: ?usize) phantom.
         .title = .{ .build = titleBuilder(selected) },
         .breakpoint = compact_breakpoint,
     });
-    return b.new(phantom.DecoratedBox{ .color = theme.colors.bg_dark, .child = scaffold.widget() }).widget();
+    return b.new(phantom.DecoratedBox{ .color = theme.color(.surface_low), .child = scaffold.widget() }).widget();
 }
 
 fn bodyBuilder(comptime selected: ?usize) *const fn (?*anyopaque, *phantom.BuildContext) phantom.Widget {
@@ -343,13 +343,11 @@ fn sidebar(b: *phantom.BuildContext, selected: ?usize) phantom.Widget {
         const label = text(b, p.title, .{
             .font = if (current) theme.body_bold_font else theme.body_font,
             .size = theme.typography.label,
-            .color = if (current) theme.accent else theme.colors.fg_primary,
+            .color = if (current) theme.color(.on_secondary_container) else theme.color(.on_surface),
         });
         const entry = b.new(phantom.DecoratedBox{
-            .color = if (current) theme.color(.surface) else null,
-            .radius = 8,
-            .border_color = if (current) phantom.Color.mix(theme.color(.surface), theme.color(.focus), 0.4) else null,
-            .border_width = 1,
+            .color = if (current) theme.color(.secondary_container) else null,
+            .radius = theme.shape.full,
             .child = b.new(phantom.Padding{
                 .insets = .symmetric(12, 10),
                 .child = label,

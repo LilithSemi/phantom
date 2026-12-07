@@ -200,7 +200,8 @@ const Tab = struct {
             var buffer: [64]u8 = undefined;
             return b.new(phantom.Button{
                 .id = try b.arena.dupe(u8, tabs.id(&buffer, index)),
-                .variant = if (selected) .primary else .secondary,
+                .variant = if (selected) .tonal else .text,
+                .radius = theme.shape.full,
                 .padding = .symmetric(14, 10),
                 .enabled = item.enabled,
                 .tab = .{ .group = tabs.group, .index = index, .selected = selected },
@@ -211,7 +212,6 @@ const Tab = struct {
                     .text = item.label,
                     .font = theme.body_bold_font,
                     .size = theme.typography.label,
-                    .color = if (selected) theme.color(.on_primary_action) else theme.colors.fg_primary,
                 }).widget(),
             }).widget();
         }
@@ -273,4 +273,42 @@ test "Tabs skip disabled entries and keep separate panel mounts" {
     try std.testing.expectEqual(@as(usize, 0), wrapped.properties.tab.?.index);
     try std.testing.expect(first.id != wrapped.id);
     try h.expectNoFaults();
+}
+
+test "the selected tab is a tonal pill and the others have no fill" {
+    const Fixture = struct {
+        fn panel(_: ?*anyopaque, b: *phantom.BuildContext) phantom.Widget {
+            return b.new(phantom.Text{ .text = "Panel" }).widget();
+        }
+    };
+    const tabs: Tabs = .{
+        .label = "Views",
+        .initial_index = 0,
+        .items = &.{
+            .{ .label = "First", .panel = .{ .build = Fixture.panel } },
+            .{ .label = "Second", .panel = .{ .build = Fixture.panel } },
+        },
+    };
+    var h = try phantom.testing.mount(std.testing.allocator, tabs.widget());
+    defer h.deinit();
+    try h.pump();
+    const theme = phantom.theme.defaultTheme(h.owner);
+    var tonal: usize = 0;
+    var clear: usize = 0;
+    var label_colors: [2]?phantom.Color = .{ null, null };
+    for (h.canvas.list.primitives.items) |p| switch (p) {
+        .rrect => |r| {
+            if (std.meta.eql(r.color, theme.color(.secondary_container))) tonal += 1;
+            if (r.color.a == 0 and r.stroke_width == 0 and r.hover_color != null) clear += 1;
+        },
+        .text => |t| {
+            if (std.mem.eql(u8, t.text, "First")) label_colors[0] = t.color;
+            if (std.mem.eql(u8, t.text, "Second")) label_colors[1] = t.color;
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 1), tonal);
+    try std.testing.expectEqual(@as(usize, 1), clear);
+    try std.testing.expectEqual(theme.color(.on_secondary_container), label_colors[0].?);
+    try std.testing.expectEqual(theme.color(.on_surface), label_colors[1].?);
 }

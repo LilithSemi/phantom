@@ -175,10 +175,9 @@ fn panel(b: *phantom.BuildContext, width: f32, child: phantom.Widget) phantom.Wi
     return b.new(phantom.SizedBox{
         .width = width,
         .child = b.new(phantom.DecoratedBox{
-            .color = theme.color(.surface),
-            .border_color = theme.color(.border),
-            .border_width = 1,
-            .radius = theme.radius,
+            .color = theme.color(.surface_high),
+            .radius = theme.shape.l,
+            .elevation = .e3,
             .child = b.new(phantom.Padding{ .insets = .all(16), .child = child }).widget(),
         }).widget(),
     }).widget();

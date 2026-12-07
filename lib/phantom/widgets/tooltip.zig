@@ -179,10 +179,9 @@ pub const Tooltip = struct {
 
 pub fn surface(b: *phantom.BuildContext, theme: *const phantom.ThemeData, message: []const u8) phantom.Widget {
     return b.new(phantom.DecoratedBox{
-        .color = theme.color(.surface),
-        .border_color = theme.color(.border),
-        .border_width = 1,
-        .radius = theme.controls.radius,
+        .color = theme.color(.surface_high),
+        .radius = theme.shape.xs,
+        .elevation = .e1,
         .child = b.new(phantom.Padding{
             .insets = .symmetric(10, 6),
             .child = b.new(phantom.Text{
@@ -192,4 +191,23 @@ pub fn surface(b: *phantom.BuildContext, theme: *const phantom.ThemeData, messag
             }).widget(),
         }).widget(),
     }).widget();
+}
+
+test "tooltip surface is surface_high with the e1 shadows and small corners" {
+    var h = try phantom.testing.mount(std.testing.allocator, (phantom.Text{ .text = "x" }).widget());
+    defer h.deinit();
+    const theme = phantom.theme.defaultTheme(h.owner);
+    var b = phantom.BuildContext{ .arena = h.arena.allocator(), .owner = h.owner };
+    const visual = surface(&b, theme, "Hint");
+    const el = try visual.mount(&b, null);
+    defer el.deinit(h.gpa);
+    _ = el.renderObject().?.layout(phantom.BoxConstraints.tight(.{ .width = 100, .height = 30 }));
+    var canvas = phantom.Canvas.init(h.gpa);
+    defer canvas.deinit();
+    try el.renderObject().?.paint(&canvas, phantom.PhysicalOffset.zero);
+    const items = canvas.list.primitives.items;
+    try std.testing.expectEqual(theme.shadowsFor(.e1)[0].?.blur, items[0].shadow.blur);
+    const fill = items[2].rrect;
+    try std.testing.expectEqual(theme.color(.surface_high), fill.color);
+    try std.testing.expectEqual(theme.shape.xs, fill.radius);
 }

@@ -25,7 +25,7 @@ pub const WindowTitleBar = struct {
             .ctx = c,
             .on_pointer_down = drag,
             .child = b.new(phantom.DecoratedBox{
-                .color = theme.colors.bg_dark,
+                .color = theme.color(.surface_low),
                 .child = b.new(phantom.Padding{
                     .insets = .{ .left = 12, .right = 12 },
                     .child = b.new(phantom.Align{ .alignment = .center_left, .child = b.new(phantom.Text{ .text = c.title }).widget() }).widget(),
@@ -47,7 +47,8 @@ pub const WindowTitleBar = struct {
     }
 
     fn control(b: *phantom.BuildContext, c: *WindowController, id: []const u8, action: WindowController.Action, tap: *const fn (*anyopaque) void) phantom.Widget {
-        const color = phantom.Theme.of(b).colors.fg_primary;
+        const theme = phantom.Theme.of(b);
+        const color = theme.color(.on_surface);
         const mark = if (action == .maximize) b.new(phantom.SizedBox{
             .width = 12,
             .height = 12,
@@ -63,7 +64,8 @@ pub const WindowTitleBar = struct {
             .label = id,
         }).widget();
         return b.new(phantom.Button{
-            .variant = .secondary,
+            .variant = .text,
+            .radius = theme.shape.none,
             .padding = .{},
             .id = id,
             .ctx = c,

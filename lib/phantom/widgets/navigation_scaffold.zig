@@ -147,9 +147,12 @@ pub const NavigationScaffold = struct {
         fn buildWide(s: *State, b: *BuildContext, body: Widget, navigation: Widget, safe: phantom.LogicalEdgeInsets) Widget {
             const navigation_box = b.new(phantom.SizedBox{
                 .width = s.navigation_width,
-                .child = b.new(phantom.Padding{
-                    .insets = .{ .left = safe.left, .top = safe.top, .bottom = safe.bottom },
-                    .child = navigation,
+                .child = b.new(phantom.DecoratedBox{
+                    .color = phantom.Theme.of(b).color(.surface_low),
+                    .child = b.new(phantom.Padding{
+                        .insets = .{ .left = safe.left, .top = safe.top, .bottom = safe.bottom },
+                        .child = navigation,
+                    }).widget(),
                 }).widget(),
             });
             return b.new(phantom.Row(.{ .children = b.newSlice(Widget, &.{
@@ -168,11 +171,11 @@ pub const NavigationScaffold = struct {
             const menu_icon = b.new(phantom.Icon{
                 .id = .menu,
                 .size = 22,
-                .color = theme.colors.fg_primary,
                 .label = "Open navigation",
             });
             const menu_button = b.new(phantom.Button{
-                .variant = .secondary,
+                .variant = .text,
+                .radius = theme.shape.full,
                 .on_tap = open,
                 .ctx = s,
                 .id = "navigation-menu",
@@ -182,7 +185,7 @@ pub const NavigationScaffold = struct {
             const bar = b.new(phantom.SizedBox{
                 .height = s.app_bar_height + safe.top,
                 .child = b.new(phantom.DecoratedBox{
-                    .color = theme.colors.bg_dark,
+                    .color = theme.color(.surface_low),
                     .child = b.new(phantom.Padding{
                         .insets = .{ .left = safe.left, .top = safe.top, .right = safe.right },
                         .child = b.new(phantom.Row(.{
@@ -212,9 +215,14 @@ pub const NavigationScaffold = struct {
             const drawer_width = @max(0, @min(s.navigation_width, viewport_width - 48));
             const drawer = b.new(phantom.SizedBox{
                 .width = drawer_width,
-                .child = b.new(phantom.Padding{
-                    .insets = .{ .left = safe.left, .top = safe.top, .bottom = safe.bottom },
-                    .child = navigation,
+                .child = b.new(phantom.DecoratedBox{
+                    .color = theme.color(.surface_low),
+                    .corners = .{ .tl = 0, .tr = theme.shape.l, .br = theme.shape.l, .bl = 0 },
+                    .elevation = .e3,
+                    .child = b.new(phantom.Padding{
+                        .insets = .{ .left = safe.left, .top = safe.top, .bottom = safe.bottom },
+                        .child = navigation,
+                    }).widget(),
                 }).widget(),
             });
             return b.new(phantom.Stack{ .children = b.newSlice(Widget, &.{
@@ -298,4 +306,66 @@ test "compact NavigationScaffold opens from the app bar and closes from the scri
     try h.collectFocus();
     try std.testing.expectEqualStrings("navigation-menu", h.focus.focusedId().?);
     try h.expectNoFaults();
+}
+
+test "wide NavigationScaffold fills the rail with surface_low" {
+    const buildBox = struct {
+        fn build(_: ?*anyopaque, b: *BuildContext) Widget {
+            return b.new(phantom.ColoredBox{ .color = phantom.Color.rgb(0.1, 0.1, 0.1) }).widget();
+        }
+    }.build;
+    var scaffold = NavigationScaffold{
+        .body = .{ .build = buildBox },
+        .navigation = .{ .build = buildBox },
+        .title = .{ .build = buildBox },
+    };
+    var media = phantom.MediaQueryData{ .size = .{ .width = 900, .height = 600 }, .dpr = 1 };
+    var query = phantom.MediaQuery{ .data = &media, .child = scaffold.widget() };
+    var h = try phantom.testing.mount(std.testing.allocator, query.widget());
+    defer h.deinit();
+    h.viewport = media.size;
+    try h.pump();
+    const theme = phantom.theme.defaultTheme(h.owner);
+    const rail = h.canvas.list.primitives.items[0].rrect;
+    try std.testing.expectEqual(theme.color(.surface_low), rail.color);
+    try std.testing.expectEqual(@as(f32, 224), rail.rect.width);
+}
+
+test "the compact drawer is surface_low with round right corners and e3 shadows" {
+    const buildBox = struct {
+        fn build(_: ?*anyopaque, b: *BuildContext) Widget {
+            return b.new(phantom.ColoredBox{ .color = phantom.Color.rgb(0.1, 0.1, 0.1) }).widget();
+        }
+    }.build;
+    var scaffold = NavigationScaffold{
+        .body = .{ .build = buildBox },
+        .navigation = .{ .build = buildBox },
+        .title = .{ .build = buildBox },
+    };
+    var media = phantom.MediaQueryData{ .size = .{ .width = 360, .height = 640 }, .dpr = 1 };
+    var query = phantom.MediaQuery{ .data = &media, .child = scaffold.widget() };
+    var h = try phantom.testing.mount(std.testing.allocator, query.widget());
+    defer h.deinit();
+    h.viewport = media.size;
+    try h.pump();
+    h.tapAt(.{ .x = 24, .y = 24 });
+    try h.pump();
+    h.owner.scheduler.tick(0);
+    h.owner.scheduler.tick(std.time.ns_per_s);
+    try h.pump();
+    const theme = phantom.theme.defaultTheme(h.owner);
+    var found = false;
+    var shadows: usize = 0;
+    for (h.canvas.list.primitives.items) |p| switch (p) {
+        .shadow => shadows += 1,
+        .rrect => |r| if (r.corners) |c| {
+            found = true;
+            try std.testing.expectEqual(theme.color(.surface_low), r.color);
+            try std.testing.expectEqual(@as(f32, 0), c.tl);
+            try std.testing.expectEqual(theme.shape.l, c.tr);
+        },
+        else => {},
+    };
+    try std.testing.expect(found);
+    try std.testing.expectEqual(@as(usize, 2), shadows);
 }
