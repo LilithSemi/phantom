@@ -1038,9 +1038,9 @@ pub const TextField = struct {
                 .menu = if (s.enabled and s.menu_position != null) s.buildMenu(b) else null,
             };
             const field = if (s.outlined) b.new(phantom.DecoratedBox{
-                .color = td.color(.surface),
+                .color = td.roles.surface orelse td.color(.surface_low),
                 .radius = td.controls.radius,
-                .border_color = if (!s.enabled) td.color(.disabled) else if (validation.len > 0) td.color(.validation_error) else if (s.focused) td.color(.focus) else td.color(.border),
+                .border_color = if (!s.enabled) td.roles.disabled orelse theme_mod.stateContent(td.color(.on_surface), .{ .disabled = true }) else if (validation.len > 0) td.roles.validation_error orelse td.color(.error_color) else if (s.focused) td.roles.focus orelse td.color(.primary) else td.roles.border orelse td.color(.outline_variant),
                 .border_width = if (s.enabled and s.focused) td.controls.focus_width else 1,
                 .child = b.new(phantom.Padding{ .insets = .symmetric(12, 8), .child = s.view.widget() }).widget(),
             }).widget() else s.view.widget();
@@ -1061,7 +1061,7 @@ pub const TextField = struct {
                 children[count] = b.new(phantom.Text{
                     .text = detail,
                     .size = td.typography.caption,
-                    .color = if (validation.len > 0) td.color(.validation_error) else td.colors.fg_muted,
+                    .color = if (validation.len > 0) td.roles.validation_error orelse td.color(.on_error_container) else td.color(.on_surface_variant),
                     .wrap = true,
                 }).widget();
                 count += 1;
@@ -1708,7 +1708,7 @@ test "an outlined TextField paints the theme focus border and a disabled field s
     try std.testing.expect(!disabled.manager.focusById("disabled"));
     try disabled.harness.pump();
     const disabled_border = disabled.harness.canvas.list.primitives.items[1].rrect;
-    try std.testing.expectEqual(theme.color(.disabled), disabled_border.color);
+    try std.testing.expectEqual(theme_mod.stateContent(theme.color(.on_surface), .{ .disabled = true }), disabled_border.color);
 }
 
 test "IME preedit is replaced by the next preedit and commit" {
@@ -2942,4 +2942,33 @@ test "a long placeholder stays inside a narrow multi-line field" {
         else => {},
     };
     try std.testing.expect(runs > 0);
+}
+
+test "an outlined TextField uses surface_low, outline_variant at rest and error_color with an error" {
+    const gpa = std.testing.allocator;
+    var field = TextField{ .id = "prompt", .outlined = true };
+    var f = try Fixture.init(gpa, &field);
+    defer f.deinit();
+    try f.refresh();
+    try f.harness.pump();
+    const theme = theme_mod.defaultTheme(f.harness.owner);
+    const items = f.harness.canvas.list.primitives.items;
+    try std.testing.expectEqual(theme.color(.surface_low), items[0].rrect.color);
+    try std.testing.expectEqual(theme.color(.outline_variant), items[1].rrect.color);
+    try std.testing.expectEqual(@as(f32, 1), items[1].rrect.stroke_width);
+
+    var invalid_field = TextField{ .id = "bad", .outlined = true, .error_text = "Required" };
+    var invalid = try Fixture.init(gpa, &invalid_field);
+    defer invalid.deinit();
+    try invalid.refresh();
+    try invalid.harness.pump();
+    try std.testing.expectEqual(theme.color(.error_color), invalid.harness.canvas.list.primitives.items[1].rrect.color);
+    var helper: ?phantom.Color = null;
+    for (invalid.harness.canvas.list.primitives.items) |p| switch (p) {
+        .text => |t| if (std.mem.eql(u8, t.text, "Required")) {
+            helper = t.color;
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(theme.color(.on_error_container), helper.?);
 }

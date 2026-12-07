@@ -167,7 +167,7 @@ const LayoutPage = struct {
                 count += 1;
             }
             return b.new(phantom.DecoratedBox{
-                .color = if (full_width) theme.colors.bg else theme.color(.surface),
+                .color = if (full_width) theme.color(.surface_high) else theme.color(.surface),
                 .border_color = if (full_width) null else theme.color(.border),
                 .border_width = 1,
                 .radius = if (full_width) 0 else theme.radius,

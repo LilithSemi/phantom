@@ -291,7 +291,7 @@ pub const DatePicker = struct {
             const text = b.new(phantom.Text{
                 .text = try b.arena.print("{d}", .{day}),
                 .size = theme.typography.label,
-                .color = if (selected) theme.color(.on_primary_action) else theme.text_color,
+                .color = if (selected) theme.roles.on_primary_action orelse theme.color(.on_primary) else theme.color(.on_surface),
             }).widget();
             const marked = if (today) b.new(phantom.Column(.{
                 .main_size = .min,
@@ -303,15 +303,15 @@ pub const DatePicker = struct {
                         .width = 4,
                         .height = 4,
                         .child = b.new(phantom.ColoredBox{
-                            .color = if (selected) theme.color(.on_primary_action) else theme.color(.primary_action),
+                            .color = if (selected) theme.roles.on_primary_action orelse theme.color(.on_primary) else theme.roles.primary_action orelse theme.color(.primary),
                             .radius = 2,
                         }).widget(),
                     }).widget(),
                 }),
             })).widget() else text;
             const contents = b.new(phantom.DecoratedBox{
-                .color = if (selected) theme.color(.primary_action) else null,
-                .radius = 6,
+                .color = if (selected) theme.roles.primary_action orelse theme.color(.primary) else null,
+                .radius = theme.shape.m,
                 .child = b.new(phantom.Center(.{ .child = marked })).widget(),
             }).widget();
             return b.new(phantom.Focus{
@@ -319,7 +319,7 @@ pub const DatePicker = struct {
                 .ctx = cell,
                 .on_key = Cell.key,
                 .on_focus_change = Cell.focused,
-                .outline = .{ .color = theme.color(.focus), .width = theme.controls.focus_width, .radius = 6 },
+                .outline = .{ .color = theme.color(.focus), .width = theme.controls.focus_width, .radius = theme.shape.m },
                 .semantics = .{
                     .role = .table_cell,
                     .column_index = column,
@@ -351,7 +351,7 @@ pub const DatePicker = struct {
                             .child = b.new(phantom.Center(.{ .child = b.new(phantom.Text{
                                 .text = short_weekdays[c],
                                 .size = theme.typography.caption,
-                                .color = theme.colors.fg_muted,
+                                .color = theme.color(.on_surface_variant),
                             }).widget() })).widget(),
                         }).widget()
                     else if (slot >= start and slot - start < count)
@@ -380,7 +380,8 @@ pub const DatePicker = struct {
 
         fn monthButton(s: *State, b: *phantom.BuildContext, label: []const u8, glyph: []const u8, enabled: bool, callback: *const fn (*anyopaque) void) phantom.Widget {
             return b.new(phantom.Button{
-                .variant = .secondary,
+                .variant = .text,
+                .radius = phantom.Theme.of(b).shape.full,
                 .label = label,
                 .enabled = enabled,
                 .padding = .symmetric(10, 8),
@@ -408,10 +409,9 @@ pub const DatePicker = struct {
                 .child = b.new(phantom.SizedBox{
                     .width = 352,
                     .child = b.new(phantom.DecoratedBox{
-                        .color = theme.color(.surface),
-                        .border_color = theme.color(.border),
-                        .border_width = 1,
-                        .radius = theme.controls.radius,
+                        .color = theme.color(.surface_high),
+                        .radius = theme.shape.l,
+                        .elevation = .e3,
                         .child = b.new(phantom.ScrollView{
                             .shrink_wrap = true,
                             .keyboard_navigation = false,
@@ -444,7 +444,7 @@ pub const DatePicker = struct {
             }).widget();
             const button = b.new(phantom.Button{
                 .id = s.trigger_id,
-                .variant = .secondary,
+                .variant = .tonal,
                 .dialog_expanded = s.open,
                 .on_tap = show,
                 .ctx = s,
@@ -473,4 +473,30 @@ test "Gregorian date validation, weekday, and calendar movement handle boundary 
     try std.testing.expectEqual(@as(usize, 4), leap.firstWeekday());
     try std.testing.expect(Date.parse("0001-01-01").?.dayBy(-1) == null);
     try std.testing.expect(Date.parse("9999-12-31").?.dayBy(1) == null);
+}
+
+test "DatePicker opens a surface_high panel with e3 shadows and a selected day in primary" {
+    const config: DatePicker = .{ .id = "when", .label = "When", .initial = DatePicker.Date.parse("2024-03-15") };
+    var h = try phantom.testing.mount(std.testing.allocator, config.widget());
+    defer h.deinit();
+    try h.pump();
+    try h.collectFocus();
+    try std.testing.expect(h.focus.focusById("when-calendar"));
+    try std.testing.expect(h.focus.dispatch(.{ .keysym = .enter }));
+    try h.pump();
+    const theme = phantom.theme.defaultTheme(h.owner);
+    var panel = false;
+    var day = false;
+    var shadows: usize = 0;
+    for (h.canvas.list.primitives.items) |p| switch (p) {
+        .shadow => shadows += 1,
+        .rrect => |r| {
+            if (std.meta.eql(r.color, theme.color(.surface_high))) panel = true;
+            if (std.meta.eql(r.color, theme.color(.primary)) and r.stroke_width == 0) day = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(panel);
+    try std.testing.expect(day);
+    try std.testing.expectEqual(@as(usize, 2), shadows);
 }

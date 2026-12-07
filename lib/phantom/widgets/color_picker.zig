@@ -180,7 +180,7 @@ pub const ColorPicker = struct {
                 .{ accent.contrastRatio(theme.colors.bg), foreground.contrastRatio(accent) },
             );
             return b.new(phantom.DecoratedBox{
-                .color = theme.colors.bg,
+                .color = theme.color(.surface_low),
                 .radius = theme.controls.radius,
                 .child = b.new(phantom.Padding{
                     .insets = .all(12),
@@ -226,6 +226,7 @@ pub const ColorPicker = struct {
                 out.* = b.new(phantom.Button{
                     .label = preset.label,
                     .variant = .secondary,
+                    .radius = theme.shape.s,
                     .padding = .all(4),
                     .on_tap = Swatch.choose,
                     .ctx = slot,
@@ -275,7 +276,7 @@ pub const ColorPicker = struct {
                 .run_gap = 8,
                 .children = b.newSlice(phantom.Widget, &.{
                     b.new(phantom.Button{
-                        .variant = .secondary,
+                        .variant = .text,
                         .on_tap = close,
                         .ctx = s,
                         .child = b.new(phantom.Text{ .text = "Cancel" }).widget(),
@@ -310,10 +311,9 @@ pub const ColorPicker = struct {
                 .child = b.new(phantom.SizedBox{
                     .width = 416,
                     .child = b.new(phantom.DecoratedBox{
-                        .color = theme.color(.surface),
-                        .border_color = theme.color(.border),
-                        .border_width = 1,
-                        .radius = theme.controls.radius,
+                        .color = theme.color(.surface_high),
+                        .radius = theme.shape.l,
+                        .elevation = .e3,
                         .child = b.new(phantom.ScrollView{
                             .shrink_wrap = true,
                             .keyboard_navigation = false,
@@ -329,6 +329,7 @@ pub const ColorPicker = struct {
             const trigger = b.new(phantom.Button{
                 .id = s.id.text,
                 .variant = .secondary,
+                .radius = phantom.Theme.of(b).shape.s,
                 .dialog_expanded = s.open,
                 .label = s.label.text,
                 .on_tap = show,
@@ -367,4 +368,31 @@ test "ColorPicker parses opaque hex and computes contrast for preview pairs" {
     try std.testing.expectEqual(@as(Rgb, 0x12abef), ColorPicker.fromColor(ColorPicker.color(0x12abef)));
     try std.testing.expectApproxEqAbs(@as(f32, 21), ColorPicker.color(0).contrastRatio(ColorPicker.color(0xffffff)), 0.001);
     try std.testing.expectEqual(@as(f32, 1), ColorPicker.color(0x7aa2f7).contrastRatio(ColorPicker.color(0x7aa2f7)));
+}
+
+test "ColorPicker opens a surface_high panel with e3 shadows" {
+    const Noop = struct {
+        fn apply(_: *anyopaque, _: ColorPicker.Rgb) void {}
+    };
+    var ctx: u8 = 0;
+    const config: ColorPicker = .{ .id = "accent", .label = "Accent", .value = 0x7aa2f7, .on_apply = Noop.apply, .ctx = &ctx };
+    var h = try phantom.testing.mount(std.testing.allocator, config.widget());
+    defer h.deinit();
+    try h.pump();
+    try h.collectFocus();
+    try std.testing.expect(h.focus.focusById("accent"));
+    try std.testing.expect(h.focus.dispatch(.{ .keysym = .enter }));
+    try h.pump();
+    const theme = phantom.theme.defaultTheme(h.owner);
+    var panel = false;
+    var shadows: usize = 0;
+    for (h.canvas.list.primitives.items) |p| switch (p) {
+        .shadow => shadows += 1,
+        .rrect => |r| if (std.meta.eql(r.color, theme.color(.surface_high))) {
+            panel = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(panel);
+    try std.testing.expectEqual(@as(usize, 2), shadows);
 }

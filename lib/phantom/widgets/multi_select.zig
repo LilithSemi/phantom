@@ -292,7 +292,8 @@ pub const MultiSelect = struct {
                     tags[tag_count] = b.new(phantom.Button{
                         .id = entry.tag_id,
                         .label = try b.arena.print("Remove {s}", .{entry.label}),
-                        .variant = .secondary,
+                        .variant = .tonal,
+                        .radius = theme.shape.s,
                         .padding = .symmetric(10, 7),
                         .on_tap = Entry.remove,
                         .ctx = entry,
@@ -306,7 +307,8 @@ pub const MultiSelect = struct {
                     .id = entry.option_id,
                     .label = entry.label,
                     .option_selected = entry.selected,
-                    .variant = .secondary,
+                    .variant = if (entry.selected) .tonal else .text,
+                    .radius = theme.shape.m,
                     .padding = .symmetric(10, 8),
                     .on_key = Entry.key,
                     .on_tap = Entry.toggle,
@@ -322,7 +324,7 @@ pub const MultiSelect = struct {
             const status = b.new(phantom.Text{
                 .text = try b.arena.dupe(u8, countText(count, &count_buffer)),
                 .size = theme.typography.caption,
-                .color = theme.colors.fg_muted,
+                .color = theme.color(.on_surface_variant),
             }).widget();
             const list = b.new(phantom.Focus{
                 .enabled = count != 0,
@@ -421,4 +423,29 @@ test "MultiSelect debounces filtered counts and combines a pending count with se
     h.owner.scheduler.tick(700 * ms);
     try std.testing.expectEqual(@as(usize, 2), h.owner.announcement.sequence);
     try h.expectNoFaults();
+}
+
+test "MultiSelect shows chosen options as tonal chips and the rest without a fill" {
+    const Noop = struct {
+        fn change(_: *anyopaque, _: usize, _: bool) void {}
+    };
+    var ctx: u8 = 0;
+    const options = [_]MultiSelect.Option{
+        .{ .id = "a", .label = "Alpha", .selected = true },
+        .{ .id = "b", .label = "Beta" },
+    };
+    const config: MultiSelect = .{ .id = "tags", .label = "Tags", .options = &options, .on_change = Noop.change, .ctx = &ctx };
+    var h = try phantom.testing.mount(std.testing.allocator, config.widget());
+    defer h.deinit();
+    try h.pump();
+    const theme = phantom.theme.defaultTheme(h.owner);
+    var tonal: usize = 0;
+    for (h.canvas.list.primitives.items) |p| switch (p) {
+        .rrect => |r| if (std.meta.eql(r.color, theme.color(.secondary_container))) {
+            tonal += 1;
+        },
+        else => {},
+    };
+    // One removable chip and one selected option row.
+    try std.testing.expectEqual(@as(usize, 2), tonal);
 }
