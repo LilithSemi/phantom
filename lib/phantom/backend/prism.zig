@@ -1842,6 +1842,13 @@ test "the two spellings of one mark draw the same thing" {
     try std.testing.expectEqualSlices(u8, large, small);
 }
 
+/// Prints the red channel of one row, so that a failed pixel check shows the row.
+fn printRedRow(px: []const u8, width: usize, row: usize) void {
+    std.debug.print("row {d}:", .{row});
+    for (0..width) |x| std.debug.print(" {d}", .{px[(row * width + x) * 4]});
+    std.debug.print("\n", .{});
+}
+
 /// Renders a black left half and a white right half on a 64 by 32 target, with
 /// a backdrop blur over the middle of the edge, and gives back the pixels.
 fn renderBlurOverEdge(gpa: std.mem.Allocator, dev: prism.Device, backend: *PrismBackend, target: *hal.Resource, tint: geom.Color) ![]u8 {
@@ -1869,6 +1876,7 @@ test "a backdrop blur smooths a hard edge inside its rect and leaves the outside
     const px = try renderBlurOverEdge(gpa, dev, &backend, target, .{ .r = 0, .g = 0, .b = 0, .a = 0 });
     // Rows read back inverted. Row 16 is in the rect and row 2 is above it.
     const inside = 31 - 16;
+    errdefer printRedRow(px, 64, inside);
     var levels: std.StaticBitSet(256) = .empty;
     for (16..48) |x| {
         const v = px[(inside * 64 + x) * 4];
@@ -1932,6 +1940,8 @@ test "a backdrop blur masks each corner by its own radius" {
     } });
     try backend.render(ctx, target, .{ .width = 64, .height = 32 }, list, geom.Color.rgb(0, 0, 0));
     const px = try dev.mapResource(target);
+    errdefer printRedRow(px, 64, 31 - 9);
+    errdefer printRedRow(px, 64, 31 - 22);
     // Rows read back inverted. The round top left corner leaves (17, 9) black,
     // and the square bottom left corner blurs (17, 22).
     try std.testing.expectEqual(@as(u8, 0), px[((31 - 9) * 64 + 17) * 4]);
