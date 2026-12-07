@@ -1474,3 +1474,70 @@ test "Tier 2: a two stop gradient runs from edge to edge and corners round only 
     try r.expectPixel(188, row(88), phantom.Color.rgb(0, 0, 0), tol);
     try r.expectPixel(150, row(50), green, tol);
 }
+
+test "Tier 2: a shadow darkens below its rect, not far above, and the surface covers its interior" {
+    const gpa = std.testing.allocator;
+    const white = phantom.Color.rgb(1, 1, 1);
+    var t = try mount(gpa, (phantom.ColoredBox{ .color = white }).widget());
+    defer t.deinit();
+    t.viewport = .{ .width = 200, .height = 200 };
+    try t.pump();
+
+    const surface = phantom.Color.rgb(0, 0.5, 1);
+    const rect: phantom.PhysicalRect = .{ .x = 50, .y = 50, .width = 100, .height = 60 };
+    try t.canvas.drawShadow(.{
+        .rect = rect,
+        .radius = 8,
+        .offset = .{ .x = 0, .y = 4 },
+        .blur = 8,
+        .color = phantom.Color.rgb(0, 0, 0),
+    });
+    try t.canvas.fillRRect(rect, 8, surface);
+
+    var r = try t.rasterize();
+    defer r.deinit();
+    // The target reads back with its rows inverted, see the image orientation golden.
+    const at = struct {
+        fn red(raster: *const Raster, x: u32, y: u32) u8 {
+            return raster.pixels[((199 - y) * raster.width + x) * 4];
+        }
+    }.red;
+    // The shadow rect ends at y 114, where its coverage is one half.
+    try std.testing.expect(at(&r, 100, 112) < 200);
+    try std.testing.expect(at(&r, 100, 112) > 0);
+    try std.testing.expect(at(&r, 100, 114) < at(&r, 100, 118));
+    // Above the rect, past the shadow edge at y = 50 + 4 - 8, the background stays white.
+    try std.testing.expectEqual(@as(u8, 255), at(&r, 100, 40));
+    try std.testing.expectEqual(@as(u8, 255), at(&r, 100, 140));
+    try r.expectPixel(100, 199 - 80, surface, 1);
+}
+
+test "Tier 2: a shadow with no surface on top leaves the surface rect clear and darkens outside it" {
+    const gpa = std.testing.allocator;
+    const white = phantom.Color.rgb(1, 1, 1);
+    var t = try mount(gpa, (phantom.ColoredBox{ .color = white }).widget());
+    defer t.deinit();
+    t.viewport = .{ .width = 200, .height = 200 };
+    try t.pump();
+
+    try t.canvas.drawShadow(.{
+        .rect = .{ .x = 50, .y = 50, .width = 100, .height = 60 },
+        .radius = 8,
+        .offset = .{ .x = 0, .y = 4 },
+        .blur = 8,
+        .spread = 2,
+        .color = phantom.Color.rgb(0, 0, 0),
+    });
+
+    var r = try t.rasterize();
+    defer r.deinit();
+    const at = struct {
+        fn red(raster: *const Raster, x: u32, y: u32) u8 {
+            return raster.pixels[((199 - y) * raster.width + x) * 4];
+        }
+    }.red;
+    try std.testing.expectEqual(@as(u8, 255), at(&r, 100, 80));
+    try std.testing.expectEqual(@as(u8, 255), at(&r, 60, 100));
+    try std.testing.expect(at(&r, 100, 112) < 200);
+    try std.testing.expect(at(&r, 151, 80) < 255);
+}

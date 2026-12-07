@@ -3074,3 +3074,27 @@ test "dom_calls: a gradient rrect adds its rule and sets no background on the el
     try std.testing.expect(!contains(rec.log.items, "cursor:pointer"));
     try std.testing.expect(!contains(rec.log.items, "createElement(style)"));
 }
+
+test "dom_calls: a shadow adds its box shadow rule and comes before the surface" {
+    const gpa = std.testing.allocator;
+    var rec = Recorder{ .gpa = gpa };
+    defer rec.deinit();
+    var list = display_list.DisplayList{};
+    defer list.deinit(gpa);
+    const rect: geometry.PhysicalRect = .{ .x = 0, .y = 0, .width = 16, .height = 16 };
+    try list.append(gpa, .{ .shadow = .{
+        .rect = rect,
+        .radius = 2,
+        .offset = .{ .x = 1, .y = 2 },
+        .blur = 4,
+        .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.3 },
+    } });
+    try list.append(gpa, .{ .rrect = .{ .rect = rect, .radius = 2, .color = geometry.Color.rgb(1, 0, 0) } });
+    try render(gpa, rec.ops(), list, .{ .width = 100, .height = 100 }, geometry.Color.rgb(0, 0, 0), null, null, null, false);
+    const cls = classAt(rec.log.items, 0).?;
+    try std.testing.expect(std.mem.startsWith(u8, cls, "pb-"));
+    var want: [128]u8 = undefined;
+    try std.testing.expect(contains(rec.log.items, try std.fmt.bufPrint(&want, "addRule(.{s}{{box-shadow:0.0625rem 0.125rem 0.25rem 0 rgba(0,0,0,0.3);pointer-events:none}})", .{cls})));
+    try std.testing.expect(!contains(rec.log.items, "createElement(style)"));
+    try std.testing.expect(classAt(rec.log.items, 1) == null);
+}

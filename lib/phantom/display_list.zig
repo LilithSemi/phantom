@@ -68,6 +68,19 @@ pub const RRect = struct {
     }
 };
 
+/// A soft shadow of a rounded rectangle, drawn before the surface that casts
+/// it. The surface covers the interior, so only the soft edge shows. `offset`,
+/// `blur` and `spread` are in physical px, as CSS `box-shadow` uses them. The
+/// character grid skips this primitive, because a cell cannot show a soft edge.
+pub const Shadow = struct {
+    rect: geom.PhysicalRect,
+    radius: f32,
+    offset: geom.PhysicalOffset,
+    blur: f32,
+    spread: f32 = 0,
+    color: geom.Color,
+};
+
 /// A single positioned glyph within a laid-out text run. `x`/`y` are baseline-
 /// relative offsets from the run's `origin`, in device pixels.
 pub const PositionedGlyph = struct { cp: u21, x: f32, y: f32 };
@@ -182,6 +195,7 @@ pub const IconPrimitive = struct {
 
 pub const Primitive = union(enum) {
     rrect: RRect,
+    shadow: Shadow,
     text: TextRun,
     push_scroll: ScrollRegion,
     pop_scroll: void,
@@ -208,6 +222,7 @@ pub fn primitiveEql(a: Primitive, b: Primitive) bool {
     if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
     return switch (a) {
         .rrect => |x| x.eql(b.rrect),
+        .shadow => |x| std.meta.eql(x, b.shadow),
         .text => |x| t: {
             const y = b.text;
             break :t x.font == y.font and
@@ -596,5 +611,26 @@ test "a gradient is compared by its stops, so a reused stop buffer cannot hide a
     try std.testing.expect(!try snap.differs(gpa, list));
 
     list.primitives.items[0].rrect.corners.?.br = 5;
+    try std.testing.expect(try snap.differs(gpa, list));
+}
+
+test "a shadow that changes its blur is a difference" {
+    const gpa = std.testing.allocator;
+    var snap: Snapshot = .{};
+    defer snap.deinit(gpa);
+
+    var list: DisplayList = .{};
+    defer list.deinit(gpa);
+    try list.append(gpa, .{ .shadow = .{
+        .rect = .{ .x = 0, .y = 0, .width = 10, .height = 10 },
+        .radius = 2,
+        .offset = .{ .x = 0, .y = 4 },
+        .blur = 8,
+        .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.3 },
+    } });
+    try std.testing.expect(try snap.differs(gpa, list));
+    try std.testing.expect(!try snap.differs(gpa, list));
+
+    list.primitives.items[0].shadow.blur = 9;
     try std.testing.expect(try snap.differs(gpa, list));
 }

@@ -2,6 +2,7 @@ const std = @import("std");
 const geom = @import("geometry.zig");
 const dl = @import("display_list.zig");
 const FaultSink = @import("FaultSink.zig");
+const theme = @import("theme.zig");
 
 pub const Canvas = struct {
     gpa: std.mem.Allocator,
@@ -77,6 +78,35 @@ pub const Canvas = struct {
             rr.gradient = .{ .angle = g.angle, .stops = stops };
         }
         try self.list.append(self.gpa, .{ .rrect = rr });
+    }
+
+    pub fn drawShadow(self: *Canvas, s: dl.Shadow) !void {
+        var shadow = s;
+        shadow.color = self.tint(s.color);
+        try self.list.append(self.gpa, .{ .shadow = shadow });
+    }
+
+    /// Draw the shadows of `level` for a surface at `rect`. Call this before
+    /// the surface is drawn. `scale` turns the logical specs into physical px.
+    /// A theme with outlines gets a ring just outside `rect` in place of shadows.
+    pub fn drawElevation(self: *Canvas, rect: geom.PhysicalRect, radius: f32, level: theme.Elevation, data: *const theme.ThemeData, scale: f32) !void {
+        if (level == .e0) return;
+        if (data.elevation_outline) {
+            const w = scale;
+            const ring: geom.PhysicalRect = .{ .x = rect.x - w, .y = rect.y - w, .width = rect.width + 2 * w, .height = rect.height + 2 * w };
+            return self.strokeRRect(ring, radius + w, w, data.color(.outline));
+        }
+        for (data.shadowsFor(level)) |spec| {
+            const s = spec orelse continue;
+            try self.drawShadow(.{
+                .rect = rect,
+                .radius = radius,
+                .offset = .{ .x = 0, .y = s.dy * scale },
+                .blur = s.blur * scale,
+                .spread = s.spread * scale,
+                .color = .{ .r = 0, .g = 0, .b = 0, .a = s.alpha },
+            });
+        }
     }
 
     pub fn drawText(self: *Canvas, run: dl.TextRun) !void {
@@ -244,4 +274,95 @@ test "fillRRectCorners records the four radii and no gradient" {
     try std.testing.expectEqual(@as(?dl.CornerRadii, corners), r.corners);
     try std.testing.expectEqual(@as(?dl.Gradient, null), r.gradient);
     try std.testing.expectEqual(@as(f32, 0), r.stroke_width);
+}
+
+test "drawShadow records the shadow with its color tinted by the opacity" {
+    var c = Canvas.init(std.testing.allocator);
+    defer c.deinit();
+    c.opacity = 0.5;
+    try c.drawShadow(.{
+        .rect = .{ .x = 4, .y = 4, .width = 20, .height = 10 },
+        .radius = 3,
+        .offset = .{ .x = 0, .y = 2 },
+        .blur = 6,
+        .spread = 1,
+        .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.4 },
+    });
+    const s = c.list.primitives.items[0].shadow;
+    try std.testing.expectEqual(@as(f32, 6), s.blur);
+    try std.testing.expectEqual(@as(f32, 1), s.spread);
+    try std.testing.expectEqual(@as(f32, 2), s.offset.y);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.2), s.color.a, 0.0001);
+}
+
+fn testTheme(palette: theme.Palette) theme.ThemeData {
+    const colors = theme.ColorScheme.tokyoNight();
+    const base: theme.ThemeData = .{
+        .colors = colors,
+        .heading_font = undefined,
+        .body_font = undefined,
+        .body_bold_font = undefined,
+        .code_font = undefined,
+        .code_bold_font = undefined,
+        .code_italic_font = undefined,
+        .text_size = 16,
+        .text_color = colors.fg,
+        .accent = colors.blue_light,
+        .code_color = colors.teal,
+        .code_background = colors.bg_dark,
+        .radius = 8,
+        .surface_alpha = 1,
+    };
+    return base.withPalette(palette);
+}
+
+test "drawElevation appends two scaled shadows at e2 and none at e0" {
+    var c = Canvas.init(std.testing.allocator);
+    defer c.deinit();
+    const t = testTheme(.dark);
+    const rect: geom.PhysicalRect = .{ .x = 10, .y = 10, .width = 40, .height = 30 };
+
+    try c.drawElevation(rect, 8, .e0, &t, 2);
+    try std.testing.expectEqual(@as(usize, 0), c.list.primitives.items.len);
+
+    try c.drawElevation(rect, 8, .e2, &t, 2);
+    try std.testing.expectEqual(@as(usize, 2), c.list.primitives.items.len);
+    const specs = t.shadowsFor(.e2);
+    for (c.list.primitives.items, specs) |p, spec| {
+        const s = p.shadow;
+        try std.testing.expectEqual(rect, s.rect);
+        try std.testing.expectEqual(@as(f32, 8), s.radius);
+        try std.testing.expectEqual(@as(f32, 0), s.offset.x);
+        try std.testing.expectEqual(spec.?.dy * 2, s.offset.y);
+        try std.testing.expectEqual(spec.?.blur * 2, s.blur);
+        try std.testing.expectEqual(spec.?.spread * 2, s.spread);
+        try std.testing.expectEqual(spec.?.alpha, s.color.a);
+    }
+}
+
+test "drawElevation in high contrast draws an outline ring outside the rect and no shadow" {
+    var c = Canvas.init(std.testing.allocator);
+    defer c.deinit();
+    const t = testTheme(.high_contrast);
+    const rect: geom.PhysicalRect = .{ .x = 10, .y = 10, .width = 40, .height = 30 };
+
+    try c.drawElevation(rect, 8, .e0, &t, 2);
+    try std.testing.expectEqual(@as(usize, 0), c.list.primitives.items.len);
+
+    try c.drawElevation(rect, 8, .e3, &t, 2);
+    try std.testing.expectEqual(@as(usize, 1), c.list.primitives.items.len);
+    const r = c.list.primitives.items[0].rrect;
+    try std.testing.expectEqual(@as(f32, 2), r.stroke_width);
+    try std.testing.expectEqual(geom.PhysicalRect{ .x = 8, .y = 8, .width = 44, .height = 34 }, r.rect);
+    try std.testing.expectEqual(@as(f32, 10), r.radius);
+    try std.testing.expectEqual(t.color(.outline), r.color);
+}
+
+test "the high contrast elevation outline keeps 3.0 contrast against the background" {
+    var c = Canvas.init(std.testing.allocator);
+    defer c.deinit();
+    const t = testTheme(.high_contrast);
+    try c.drawElevation(.{ .x = 0, .y = 0, .width = 10, .height = 10 }, 0, .e1, &t, 1);
+    const ring = c.list.primitives.items[0].rrect.color;
+    try std.testing.expect(ring.contrastRatio(t.colors.bg) >= 3.0);
 }

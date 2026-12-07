@@ -266,6 +266,28 @@ const Builder = struct {
         try self.rules.append(self.arena, .{ .hash = hash, .css = css.items });
     }
 
+    /// A div of the rect size with the box shadow in its class rule. A box
+    /// shadow shows only outside the border box, so the div needs no fill. The
+    /// div lets pointer events through to what is under it.
+    fn shadow(self: *Builder, s: display_list.Shadow) !void {
+        const o = self.offset();
+        var abuf: [8]u8 = undefined;
+        const style = try self.arena.print("position:absolute;left:{f};top:{f};width:{f};height:{f};border-radius:{f}", .{ dom.rem(s.rect.x - o.x), dom.rem(s.rect.y - o.y), dom.rem(s.rect.width), dom.rem(s.rect.height), dom.rem(s.radius) });
+        const decl = try self.arena.print("box-shadow:{f} {f} {f} {f} rgba({d},{d},{d},{s});pointer-events:none", .{ dom.rem(s.offset.x), dom.rem(s.offset.y), dom.rem(s.blur), dom.rem(s.spread), dom.ch(s.color.r), dom.ch(s.color.g), dom.ch(s.color.b), dom.alpha(&abuf, s.color.a) });
+        const hash = std.hash.Wyhash.hash(0, decl);
+        const cls = try self.arena.print("pb-{x}", .{hash});
+        std.debug.assert(cls.len <= class_len);
+
+        const attrs = try self.arena.alloc(Attr, 1);
+        attrs[0] = .{ .name = "class", .value = cls };
+        try self.add(.{ .kind = .element, .tag = "div", .style = style, .attrs = attrs });
+
+        for (self.rules.items) |rule| {
+            if (rule.hash == hash) return;
+        }
+        try self.rules.append(self.arena, .{ .hash = hash, .css = try self.arena.print(".{s}{{{s}}}", .{ cls, decl }) });
+    }
+
     fn image(self: *Builder, img: display_list.ImagePrimitive) !void {
         const im: *image_mod.Image = @ptrCast(@alignCast(img.image));
         // An image with no encoded bytes has nothing an <img> can show.
@@ -656,6 +678,7 @@ pub fn build(arena: std.mem.Allocator, list: display_list.DisplayList, viewport:
 
     for (list.primitives.items) |p| switch (p) {
         .rrect => |r| try b.rrect(r),
+        .shadow => |s| try b.shadow(s),
         .image => |img| try b.image(img),
         // A hosted client texture has no representation in a browser build.
         .texture => {},
@@ -1109,4 +1132,62 @@ test "vdom: a stroke ignores the gradient and keeps its solid border" {
     try std.testing.expect(std.mem.indexOf(u8, node.style, "border:0.125rem solid rgba(255,0,0,1)") != null);
     try std.testing.expectEqual(@as(usize, 0), node.attrs.len);
     try std.testing.expectEqual(@as(usize, 0), tree.rules.len);
+}
+
+const test_shadow: display_list.Shadow = .{
+    .rect = .{ .x = 16, .y = 32, .width = 64, .height = 48 },
+    .radius = 8,
+    .offset = .{ .x = 0, .y = 4 },
+    .blur = 8,
+    .spread = 2,
+    .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.3 },
+};
+
+test "vdom: a shadow is a div the size of its rect before the surface, with a box shadow rule" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var list: display_list.DisplayList = .{};
+    defer list.deinit(gpa);
+    try list.append(gpa, .{ .shadow = test_shadow });
+    try list.append(gpa, .{ .rrect = .{ .rect = test_shadow.rect, .radius = 8, .color = geometry.Color.rgb(1, 1, 1) } });
+    const tree = try testBuild(arena_state.allocator(), list);
+    try std.testing.expectEqual(@as(usize, 2), tree.root.children.len);
+    const node = tree.root.children[0];
+    try std.testing.expectEqualStrings("position:absolute;left:1rem;top:2rem;width:4rem;height:3rem;border-radius:0.5rem", node.style);
+    const cls = node.attrs[0].value;
+    try std.testing.expect(std.mem.startsWith(u8, cls, "pb-"));
+    try std.testing.expectEqual(@as(usize, 1), tree.rules.len);
+    var want: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        try std.fmt.bufPrint(&want, ".{s}{{box-shadow:0 0.25rem 0.5rem 0.125rem rgba(0,0,0,0.3);pointer-events:none}}", .{cls}),
+        tree.rules[0].css,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, tree.root.children[1].style, "background:rgba(255,255,255,1)") != null);
+}
+
+test "vdom: equal shadows share one rule, and offset, blur, spread and color each make a new one" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var list: display_list.DisplayList = .{};
+    defer list.deinit(gpa);
+    var moved = test_shadow;
+    moved.rect.y += 100;
+    var dx = test_shadow;
+    dx.offset.x = 1;
+    var blur = test_shadow;
+    blur.blur = 9;
+    var spread = test_shadow;
+    spread.spread = 0;
+    var color = test_shadow;
+    color.color.a = 0.5;
+    for ([_]display_list.Shadow{ test_shadow, moved, dx, blur, spread, color }) |s| try list.append(gpa, .{ .shadow = s });
+    const tree = try testBuild(arena_state.allocator(), list);
+    const kids = tree.root.children;
+    try std.testing.expectEqualStrings(kids[0].attrs[0].value, kids[1].attrs[0].value);
+    for (kids[2..], 2..) |a, i| {
+        for (kids[0..i]) |b| try std.testing.expect(!std.mem.eql(u8, a.attrs[0].value, b.attrs[0].value));
+    }
+    try std.testing.expectEqual(@as(usize, 5), tree.rules.len);
 }

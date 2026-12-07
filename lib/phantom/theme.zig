@@ -194,6 +194,25 @@ pub const Spacing = struct {
 /// Which elevation layer a surface sits on. `Surface` provides it to descendants.
 pub const SurfaceLevel = enum { background, container, container_high };
 
+/// How high a surface floats over the one below it. `e0` is flat.
+pub const Elevation = enum(u3) { e0, e1, e2, e3, e4, e5 };
+
+/// One black shadow in logical units. `dy` moves it down.
+pub const ShadowSpec = struct { dy: f32, blur: f32, spread: f32, alpha: f32 };
+
+/// A contact shadow and a soft shadow for each level above `e0`.
+const elevation_shadows = [_][2]ShadowSpec{
+    .{ .{ .dy = 1, .blur = 2, .spread = 0, .alpha = 0.30 }, .{ .dy = 1, .blur = 3, .spread = 1, .alpha = 0.15 } },
+    .{ .{ .dy = 1, .blur = 3, .spread = 0, .alpha = 0.30 }, .{ .dy = 2, .blur = 6, .spread = 2, .alpha = 0.15 } },
+    .{ .{ .dy = 2, .blur = 4, .spread = 0, .alpha = 0.30 }, .{ .dy = 4, .blur = 8, .spread = 3, .alpha = 0.15 } },
+    .{ .{ .dy = 2, .blur = 5, .spread = 0, .alpha = 0.30 }, .{ .dy = 6, .blur = 10, .spread = 4, .alpha = 0.15 } },
+    .{ .{ .dy = 3, .blur = 6, .spread = 0, .alpha = 0.30 }, .{ .dy = 8, .blur = 12, .spread = 6, .alpha = 0.15 } },
+};
+
+comptime {
+    std.debug.assert(elevation_shadows.len == std.enums.values(Elevation).len - 1);
+}
+
 pub const State = struct {
     hovered: bool = false,
     pressed: bool = false,
@@ -268,6 +287,16 @@ pub const ThemeData = struct {
     radius: f32,
     /// Opacity of a panel drawn over the wallpaper. 0 is invisible, 1 is opaque.
     surface_alpha: f32,
+    /// Show elevation with an outline in place of shadows.
+    elevation_outline: bool = false,
+
+    /// The contact and soft shadow for `level`, or nulls when the level is
+    /// flat or the theme uses outlines.
+    pub fn shadowsFor(self: *const ThemeData, level: Elevation) [2]?ShadowSpec {
+        if (level == .e0 or self.elevation_outline) return .{ null, null };
+        const pair = elevation_shadows[@backingInt(level) - 1];
+        return .{ pair[0], pair[1] };
+    }
 
     pub fn color(self: *const ThemeData, comptime role: std.meta.FieldEnum(ColorRoles)) Color {
         return @field(self.roles, @tagName(role)) orelse switch (role) {
@@ -305,7 +334,7 @@ pub const ThemeData = struct {
         };
     }
 
-    /// A tinted fill for `base`, lighter than `base` on a light background.
+    /// A fill for `base` mixed toward the background.
     fn container(self: *const ThemeData, base: Color) Color {
         const light = onColor(self.colors.bg).r == 0;
         return Color.mix(base, self.colors.bg, if (light) 0.85 else 0.78);
@@ -365,6 +394,7 @@ pub const ThemeData = struct {
             },
         };
         if (palette == .high_contrast) result.controls.focus_width = @max(result.controls.focus_width, 3);
+        result.elevation_outline = self.elevation_outline or palette == .high_contrast;
         return result;
     }
 };
@@ -747,4 +777,46 @@ test "hoverFill and activeFill match the state table" {
     const on = t.colors.bg_dark;
     try std.testing.expectEqual(stateFill(base, on, .{ .hovered = true }), t.hoverFill(base, on));
     try std.testing.expectEqual(stateFill(base, on, .{ .pressed = true }), t.activeFill(base, on));
+}
+
+test "e0 casts no shadow and every higher level blurs more than the one below" {
+    var sink = FaultSink{};
+    var owner = BuildOwner{ .gpa = std.testing.allocator, .sink = &sink };
+    defer owner.deinit();
+    const t = themeFor(&owner, .dark);
+    const flat = t.shadowsFor(.e0);
+    try std.testing.expect(flat[0] == null and flat[1] == null);
+
+    var previous = [2]f32{ 0, 0 };
+    for ([_]Elevation{ .e1, .e2, .e3, .e4, .e5 }) |level| {
+        const pair = t.shadowsFor(level);
+        for (pair, &previous) |spec, *last| {
+            const s = spec.?;
+            try std.testing.expect(s.blur > last.*);
+            try std.testing.expect(s.alpha > 0 and s.alpha <= 1);
+            last.* = s.blur;
+        }
+    }
+}
+
+test "the high contrast palette casts no shadow at any level" {
+    var sink = FaultSink{};
+    var owner = BuildOwner{ .gpa = std.testing.allocator, .sink = &sink };
+    defer owner.deinit();
+    const t = themeFor(&owner, .high_contrast);
+    try std.testing.expect(t.elevation_outline);
+    for ([_]Elevation{ .e0, .e1, .e2, .e3, .e4, .e5 }) |level| {
+        const pair = t.shadowsFor(level);
+        try std.testing.expect(pair[0] == null and pair[1] == null);
+    }
+    try std.testing.expect(!themeFor(&owner, .dark).elevation_outline);
+}
+
+test "withPalette keeps an elevation outline that was set by hand" {
+    var sink = FaultSink{};
+    var owner = BuildOwner{ .gpa = std.testing.allocator, .sink = &sink };
+    defer owner.deinit();
+    var t = themeFor(&owner, .dark);
+    t.elevation_outline = true;
+    try std.testing.expect(t.withPalette(.light).elevation_outline);
 }

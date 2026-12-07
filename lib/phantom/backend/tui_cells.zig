@@ -401,6 +401,8 @@ pub fn render(grid: *CellGrid, list: DisplayList, ctx: Ctx) !void {
                 translated.rect = translateRect(p.rect, offset);
                 paintImageFallback(grid, translated, ctx);
             },
+            // A cell cannot show a soft edge, see `Shadow`.
+            .shadow => {},
             // GPU-owned client buffers cannot be sampled by a character grid.
             .texture => {},
             .icon => |p| {
@@ -1274,4 +1276,38 @@ test "corners do not change what the grid draws" {
     try render(&cornered, list, .{ .cell_w = 8, .cell_h = 16 });
 
     for (plain.back, cornered.back) |a, b| try std.testing.expect(a.eql(b));
+}
+
+test "a shadow does not change what the grid draws" {
+    const gpa = std.testing.allocator;
+    var plain = try CellGrid.init(gpa, 6, 6);
+    defer plain.deinit();
+    var shaded = try CellGrid.init(gpa, 6, 6);
+    defer shaded.deinit();
+    plain.clear(.{ .r = 0, .g = 0, .b = 0 });
+    shaded.clear(.{ .r = 0, .g = 0, .b = 0 });
+
+    const surface: dl.Primitive = .{ .rrect = .{
+        .rect = .{ .x = 8, .y = 16, .width = 24, .height = 32 },
+        .radius = 0,
+        .color = geom.Color.rgb(1, 1, 1),
+    } };
+    var list: DisplayList = .{};
+    defer list.deinit(gpa);
+    try list.append(gpa, surface);
+    try render(&plain, list, .{ .cell_w = 8, .cell_h = 16 });
+
+    list.clear();
+    try list.append(gpa, .{ .shadow = .{
+        .rect = surface.rrect.rect,
+        .radius = 0,
+        .offset = .{ .x = 0, .y = 8 },
+        .blur = 16,
+        .spread = 4,
+        .color = geom.Color.rgb(1, 0, 0),
+    } });
+    try list.append(gpa, surface);
+    try render(&shaded, list, .{ .cell_w = 8, .cell_h = 16 });
+
+    for (plain.back, shaded.back) |a, b| try std.testing.expect(a.eql(b));
 }

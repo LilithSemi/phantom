@@ -331,6 +331,8 @@ fn intersectScissor(a: ?hal.ScissorRect, b: hal.ScissorRect) hal.ScissorRect {
 }
 
 fn appendQuad(verts: *std.ArrayList(Vtx), gpa: std.mem.Allocator, r: dl.RRect, vp: geom.PhysicalSize, flip_y: bool, off: geom.PhysicalOffset) !void {
+    // A negative width selects the shadow path in the shader.
+    std.debug.assert(r.stroke_width >= 0);
     const hx = r.rect.width / 2.0;
     const hy = r.rect.height / 2.0;
     const cx = r.rect.x + hx - off.x;
@@ -360,6 +362,33 @@ fn appendQuad(verts: *std.ArrayList(Vtx), gpa: std.mem.Allocator, r: dl.RRect, v
         const clip = toClip(cx + lx, cy + ly, vp, flip_y);
         const c = colors[i];
         v[i] = .{ .x = clip[0], .y = clip[1], .lx = lx, .ly = ly, .hx = hx, .hy = hy, .r = r.radius, .sw = r.stroke_width, .cr = c.r, .cg = c.g, .cb = c.b, .ca = c.a, .tl = k.tl, .tr = k.tr, .br = k.br, .bl = k.bl };
+    }
+    const idx = [6]usize{ 0, 1, 2, 0, 2, 3 };
+    for (idx) |i| try verts.append(gpa, v[i]);
+}
+
+/// A shadow goes through the rect pipeline as a quad grown by the blur. Its
+/// stroke width is the negative blur, which selects the soft edge in the shader.
+/// The corners carry the offset, spread and radius of the surface, which the
+/// shader cuts out. This keeps the vertex at the 16 scalar inputs the software
+/// driver accepts.
+fn appendShadowQuad(verts: *std.ArrayList(Vtx), gpa: std.mem.Allocator, s: dl.Shadow, vp: geom.PhysicalSize, flip_y: bool, off: geom.PhysicalOffset) !void {
+    const hx = @max(s.rect.width / 2.0 + s.spread, 0);
+    const hy = @max(s.rect.height / 2.0 + s.spread, 0);
+    const radius = @max(s.radius + s.spread, 0);
+    // A blur of half a pixel keeps a hard shadow on the shadow path with an
+    // anti aliased edge.
+    const blur = @max(s.blur, 0.5);
+    const cx = s.rect.x + s.rect.width / 2.0 + s.offset.x - off.x;
+    const cy = s.rect.y + s.rect.height / 2.0 + s.offset.y - off.y;
+    const ex = hx + blur;
+    const ey = hy + blur;
+    const local = [4][2]f32{ .{ -ex, -ey }, .{ ex, -ey }, .{ ex, ey }, .{ -ex, ey } };
+    const c = s.color;
+    var v: [4]Vtx = undefined;
+    for (&v, local) |*out, l| {
+        const clip = toClip(cx + l[0], cy + l[1], vp, flip_y);
+        out.* = .{ .x = clip[0], .y = clip[1], .lx = l[0], .ly = l[1], .hx = hx, .hy = hy, .r = radius, .sw = -blur, .cr = c.r, .cg = c.g, .cb = c.b, .ca = c.a, .tl = s.offset.x, .tr = s.offset.y, .br = s.spread, .bl = @max(s.radius, 0) };
     }
     const idx = [6]usize{ 0, 1, 2, 0, 2, 3 };
     for (idx) |i| try verts.append(gpa, v[i]);
@@ -653,6 +682,10 @@ pub const PrismBackend = struct {
             .rrect => |r| {
                 try batch.begin(.rect);
                 try appendQuad(&batch.verts, self.gpa, r, viewport, self.flip_y, cur_off);
+            },
+            .shadow => |s| {
+                try batch.begin(.rect);
+                try appendShadowQuad(&batch.verts, self.gpa, s, viewport, self.flip_y, cur_off);
             },
             .image => |img_prim| {
                 const img: *image_mod.Image = @ptrCast(@alignCast(img_prim.image));
