@@ -42,7 +42,7 @@ const RenderButton = struct {
     focus_width: f32 = 0,
     radius: f32,
     /// Inherited by the label and icon below the button.
-    content: theme_mod.ContentColor = .{ .color = .{}, .wrap = true },
+    content: theme_mod.ContentColor = .{ .color = .{}, .wrap = true, .overflow = .ellipsis },
     border_width: f32,
     physical_radius: f32 = 0,
     physical_border: f32 = 0,
@@ -1125,7 +1125,7 @@ test "a short Button label stays on one line" {
     try std.testing.expectEqual(@as(usize, 1), textRuns(h.canvas.list));
 }
 
-fn railLabels(gpa: std.mem.Allocator, label: []const u8, rail: f32) !struct { lines: usize, broke: bool } {
+fn railLabels(gpa: std.mem.Allocator, label: []const u8, rail: f32) !struct { lines: usize, broke: bool, shortened: bool } {
     const text = phantom.Text{ .text = label };
     const button = Button{ .variant = .secondary, .padding = phantom.LogicalEdgeInsets.symmetric(12, 8), .child = text.widget() };
     const row = phantom.Row(.{ .children = &.{
@@ -1139,14 +1139,17 @@ fn railLabels(gpa: std.mem.Allocator, label: []const u8, rail: f32) !struct { li
     try h.pump();
     var n: usize = 0;
     var broke = false;
+    var shortened = false;
     for (h.canvas.list.primitives.items) |p| switch (p) {
         .text => |t| {
             n += 1;
-            if (t.text.len < label.len and std.mem.indexOfScalar(u8, label, ' ') == null) broke = true;
+            if (t.text.len < label.len and std.mem.indexOfScalar(u8, label, ' ') == null) shortened = true;
+            const stem = std.mem.trimEnd(u8, t.text, ".\u{2026}");
+            if (!std.mem.startsWith(u8, label, stem)) broke = true;
         },
         else => {},
     };
-    return .{ .lines = n, .broke = broke };
+    return .{ .lines = n, .broke = broke, .shortened = shortened };
 }
 
 test "a one word label that only misses the padded width keeps its line" {
@@ -1160,7 +1163,8 @@ test "a label with spaces still wraps on spaces in a narrow box" {
     try std.testing.expect(r.lines > 1);
 }
 
-test "a word far wider than the box still breaks as a last resort" {
+test "a word far wider than the box is cut with an ellipsis and not broken" {
     const r = try railLabels(std.testing.allocator, "Supercalifragilisticexpialidocious", 232);
-    try std.testing.expect(r.lines > 1);
+    try std.testing.expectEqual(@as(usize, 1), r.lines);
+    try std.testing.expect(r.shortened);
 }

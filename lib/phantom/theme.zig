@@ -261,7 +261,12 @@ fn onColor(c: Color) Color {
 /// own color ignores it. A control sets `wrap` so its label breaks to the
 /// control width instead of running past it. `wrap_slack` is how far a word
 /// that does not fit may run into the padding before it breaks mid-word.
-pub const ContentColor = struct { color: Color, wrap: bool = false, wrap_slack: f32 = 0 };
+/// `overflow` is what a Text does with text that does not fit its box.
+pub const ContentColor = struct { color: Color, wrap: bool = false, wrap_slack: f32 = 0, overflow: TextOverflow = .clip };
+
+/// What a Text paints when its text does not fit. `.clip` keeps all of it and
+/// `.ellipsis` ends the visible text with an ellipsis.
+pub const TextOverflow = enum { clip, ellipsis };
 
 pub const ControlStyle = struct {
     radius: f32 = (Shape{}).s,

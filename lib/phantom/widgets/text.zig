@@ -9,6 +9,7 @@ const layout_mod = phantom.layout;
 const text_layout = @import("../text/layout.zig");
 const Font = @import("../text/Font.zig");
 const mono = @import("../text/mono.zig");
+const fit = @import("../text/fit.zig");
 const dl = phantom.display_list;
 const theme_mod = @import("../theme.zig");
 
@@ -33,6 +34,10 @@ const RenderText = struct {
     wrap: bool = false,
     /// Logical width a word may run past the wrap width before it breaks mid-word.
     wrap_slack: f32 = 0,
+    overflow: theme_mod.TextOverflow = .clip,
+    max_lines: ?u32 = null,
+    /// The shortened copy that is painted. Null when `text` is painted whole.
+    shown: ?[]u8 = null,
     para: ?text_layout.Paragraph = null,
     /// Points at `BuildOwner.text_metrics`, which outlives every element in the tree.
     /// A pointer and not a copy, so a resize that changes the cell size reaches the
@@ -55,46 +60,41 @@ const RenderText = struct {
         }
     }
 
-    fn breaksWord(self: *const RenderText, p: text_layout.Paragraph) bool {
+    fn breaksWord(src: []const u8, p: text_layout.Paragraph) bool {
         for (p.lines) |l| {
-            if (l.end >= self.text.len) continue;
-            if (self.text[l.end] != ' ' and self.text[l.end] != '\n') return true;
+            if (l.end >= src.len) continue;
+            if (src[l.end] != ' ' and src[l.end] != '\n') return true;
         }
         return false;
     }
 
-    fn layoutFn(base: *RenderObject, c: layout_mod.BoxConstraints) geom.PhysicalSize {
-        const self: *RenderText = @fieldParentPtr("base", base);
-        if (self.para) |*p| {
-            p.deinit(self.gpa);
-            self.para = null;
-        }
-        self.physical_size = self.size * c.scale;
-        // A zero width tells `layoutParagraph` not to wrap, which is exactly
-        // what an unwrapped Text wants and what an unbounded constraint means.
-        const wrap_width: f32 = if (self.wrap) c.max_width else 0;
-        var p = text_layout.layoutParagraph(
+    /// The text that is painted: the elided copy when there is one.
+    fn painted(self: *const RenderText) []const u8 {
+        return self.shown orelse self.text;
+    }
+
+    fn layoutWrapped(self: *RenderText, src: []const u8, wrap_width: f32, scale: f32) !text_layout.Paragraph {
+        var p = try text_layout.layoutParagraph(
             self.gpa,
             self.font,
-            self.text,
+            src,
             self.physical_size,
             self.text_metrics.*,
             wrap_width,
-        ) catch {
-            return c.constrain(.{ .width = 0, .height = 0 });
-        };
-        if (wrap_width > 0 and self.wrap_slack > 0 and self.breaksWord(p)) {
+        );
+        errdefer p.deinit(self.gpa);
+        if (wrap_width > 0 and self.wrap_slack > 0 and breaksWord(src, p)) {
             // A word that only just misses the width keeps its line and runs
             // into the padding. A word that still misses breaks as before.
             if (text_layout.layoutParagraph(
                 self.gpa,
                 self.font,
-                self.text,
+                src,
                 self.physical_size,
                 self.text_metrics.*,
-                wrap_width + self.wrap_slack * c.scale,
+                wrap_width + self.wrap_slack * scale,
             )) |wide| {
-                if (self.breaksWord(wide)) {
+                if (breaksWord(src, wide)) {
                     var w = wide;
                     w.deinit(self.gpa);
                 } else {
@@ -103,8 +103,109 @@ const RenderText = struct {
                 }
             } else |_| {}
         }
-        self.para = p;
+        return p;
+    }
+
+    fn appendCut(
+        self: *RenderText,
+        out: *std.ArrayList(u8),
+        measure: fit.Measure,
+        segment: []const u8,
+        limit: f32,
+        room: f32,
+        mark: []const u8,
+    ) !void {
+        if (measure.width(segment) <= limit) return out.appendSlice(self.gpa, segment);
+        const cut = try fit.fitLine(self.gpa, measure, segment, room - measure.width(mark));
+        defer self.gpa.free(cut);
+        try out.appendSlice(self.gpa, cut);
+        try out.appendSlice(self.gpa, mark);
+    }
+
+    /// The text shortened to the width and `max_lines`, or null when it
+    /// already fits. A wrapped word wider than the line is cut and ends in the
+    /// mark. Owned by the caller.
+    fn elide(self: *RenderText, width: f32, scale: f32) !?[]u8 {
+        const measure: fit.Measure = .{ .font = self.font, .size = self.physical_size, .metrics = self.text_metrics.* };
+        const ellipsis = self.overflow == .ellipsis;
+        const mark: []const u8 = if (!ellipsis) "" else if (self.font.hasGlyph(0x2026)) "\u{2026}" else "...";
+        const bounded = width > 0 and std.math.isFinite(width);
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(self.gpa);
+        if (ellipsis and bounded) {
+            const limit = if (self.wrap) width + self.wrap_slack * scale else width;
+            var i: usize = 0;
+            while (i < self.text.len) {
+                var j = i;
+                while (j < self.text.len and self.text[j] != '\n' and !(self.wrap and self.text[j] == ' ')) j += 1;
+                try self.appendCut(&out, measure, self.text[i..j], limit, width, mark);
+                if (j < self.text.len) {
+                    try out.append(self.gpa, self.text[j]);
+                    j += 1;
+                }
+                i = j;
+            }
+        } else {
+            try out.appendSlice(self.gpa, self.text);
+        }
+
+        if (self.max_lines) |max| {
+            var p = try self.layoutWrapped(out.items, if (self.wrap) width else 0, scale);
+            defer p.deinit(self.gpa);
+            const keep = @max(1, max);
+            if (p.lines.len > keep) {
+                const last = p.lines[keep - 1];
+                var line = std.mem.trimEnd(u8, out.items[last.start..last.end], " ");
+                var cut: ?[]u8 = null;
+                defer if (cut) |c| self.gpa.free(c);
+                if (ellipsis and !std.mem.endsWith(u8, line, mark)) {
+                    if (bounded and measure.width(line) + measure.width(mark) > width) {
+                        cut = try fit.fitLine(self.gpa, measure, line, width - measure.width(mark));
+                        line = std.mem.trimEnd(u8, cut.?, " ");
+                    }
+                }
+                var next: std.ArrayList(u8) = .empty;
+                errdefer next.deinit(self.gpa);
+                try next.appendSlice(self.gpa, out.items[0..last.start]);
+                try next.appendSlice(self.gpa, line);
+                if (ellipsis and !std.mem.endsWith(u8, line, mark)) try next.appendSlice(self.gpa, mark);
+                out.deinit(self.gpa);
+                out = next;
+            }
+        }
+
+        if (std.mem.eql(u8, out.items, self.text)) {
+            out.deinit(self.gpa);
+            return null;
+        }
+        return try out.toOwnedSlice(self.gpa);
+    }
+
+    fn layoutFn(base: *RenderObject, c: layout_mod.BoxConstraints) geom.PhysicalSize {
+        const self: *RenderText = @fieldParentPtr("base", base);
+        if (self.para) |*p| {
+            p.deinit(self.gpa);
+            self.para = null;
+        }
+        self.dropShown();
+        self.physical_size = self.size * c.scale;
+        // A zero width tells `layoutParagraph` not to wrap, which is exactly
+        // what an unwrapped Text wants and what an unbounded constraint means.
+        const wrap_width: f32 = if (self.wrap) c.max_width else 0;
+        if (self.overflow == .ellipsis or self.max_lines != null) {
+            self.shown = self.elide(c.max_width, c.scale) catch null;
+        }
+        self.para = self.layoutWrapped(self.painted(), wrap_width, c.scale) catch {
+            return c.constrain(.{ .width = 0, .height = 0 });
+        };
+        const p = self.para.?;
         return c.constrain(.{ .width = p.width, .height = p.height });
+    }
+
+    fn dropShown(self: *RenderText) void {
+        if (self.shown) |s| self.gpa.free(s);
+        self.shown = null;
     }
 
     fn paintFn(base: *RenderObject, cv: *Canvas, offset: geom.PhysicalOffset) anyerror!void {
@@ -127,7 +228,7 @@ const RenderText = struct {
             }
             cv.drawText(.{
                 .glyphs = l.glyphs,
-                .text = self.text[l.start..l.end],
+                .text = self.painted()[l.start..l.end],
                 .font = @ptrCast(self.font),
                 .size = self.physical_size,
                 .color = self.color,
@@ -143,6 +244,7 @@ const RenderText = struct {
     fn destroyFn(base: *RenderObject, gpa: std.mem.Allocator) void {
         const self: *RenderText = @fieldParentPtr("base", base);
         if (self.para) |*p| p.deinit(self.gpa);
+        self.dropShown();
         // RenderText owns a copy of the string (the widget config it came from lives
         // in the per-frame build arena, which is reset after each frame).
         gpa.free(self.text);
@@ -162,6 +264,12 @@ pub const Text = struct {
     /// Off by default, so an existing layout keeps the height it had. A caller
     /// that wants a paragraph asks for one.
     wrap: bool = false,
+    /// What to paint when the text does not fit. Null takes the value a parent
+    /// control sets, and otherwise `.clip`. `.ellipsis` ends the painted text in
+    /// an ellipsis. The semantics label keeps the full text.
+    overflow: ?theme_mod.TextOverflow = null,
+    /// Keep at most this many lines. Needs a width to wrap to, or line feeds.
+    max_lines: ?u32 = null,
 
     const vtable = Widget.VTable{ .mount = mount, .update = update };
 
@@ -171,7 +279,7 @@ pub const Text = struct {
 
     // Resolve font/size/color from an optional parent element chain or the owner default theme.
     // Explicit fields on Text always win; null fields fall back to the theme.
-    fn resolve(self: *const Text, parent: ?*Element, bctx: *phantom.BuildContext) struct { font: *Font, size: f32, color: geom.Color, wrap: bool, wrap_slack: f32 } {
+    fn resolve(self: *const Text, parent: ?*Element, bctx: *phantom.BuildContext) struct { font: *Font, size: f32, color: geom.Color, wrap: bool, wrap_slack: f32, overflow: theme_mod.TextOverflow } {
         const td = phantom.inheritedOf(parent, theme_mod.ThemeData) orelse theme_mod.defaultTheme(bctx.owner);
         return .{
             .font = self.font orelse td.body_font,
@@ -179,6 +287,7 @@ pub const Text = struct {
             .color = self.color orelse if (phantom.inheritedOf(parent, theme_mod.ContentColor)) |content| content.color else td.text_color,
             .wrap = self.wrap or if (phantom.inheritedOf(parent, theme_mod.ContentColor)) |content| content.wrap else false,
             .wrap_slack = if (phantom.inheritedOf(parent, theme_mod.ContentColor)) |content| content.wrap_slack else 0,
+            .overflow = self.overflow orelse if (phantom.inheritedOf(parent, theme_mod.ContentColor)) |content| content.overflow else .clip,
         };
     }
 
@@ -209,6 +318,8 @@ pub const Text = struct {
             .color = r.color,
             .wrap = r.wrap,
             .wrap_slack = r.wrap_slack,
+            .overflow = r.overflow,
+            .max_lines = self.max_lines,
             .text_metrics = &bctx.owner.text_metrics,
         };
         ro.installHeading(self.heading_level);
@@ -243,6 +354,9 @@ pub const Text = struct {
         ro.color = r.color;
         ro.wrap = r.wrap;
         ro.wrap_slack = r.wrap_slack;
+        ro.overflow = r.overflow;
+        ro.max_lines = self.max_lines;
+        ro.dropShown();
         // Dropped rather than re-laid out here: the next layout rebuilds it,
         // and it cannot be rebuilt now because the constraints are not known.
         if (ro.para) |*p| {
@@ -540,4 +654,148 @@ test "an empty Text emits no run at all, so no backend receives a zero length sl
     for (h.canvas.list.primitives.items) |prim| {
         try std.testing.expect(prim != .text);
     }
+}
+
+fn textRuns(gpa: std.mem.Allocator, list: phantom.display_list.DisplayList) ![][]const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(gpa);
+    for (list.primitives.items) |prim| {
+        if (prim == .text) try out.append(gpa, prim.text.text);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+fn markFor(font: *const Font) []const u8 {
+    return if (font.hasGlyph(0x2026)) "\u{2026}" else "...";
+}
+
+test "an ellipsis Text in a narrow box paints a shortened line and keeps the full label" {
+    const gpa = std.testing.allocator;
+    const full = "a string far longer than the box it is given";
+    var h = try phantom.testing.mount(gpa, blk: {
+        const t = Text{ .text = full, .size = 16, .overflow = .ellipsis };
+        break :blk t.widget();
+    });
+    defer h.deinit();
+    h.viewport = .{ .width = 120, .height = 200 };
+    try h.pump();
+
+    const ro: *RenderText = @fieldParentPtr("base", h.root.render_object.?);
+    const runs = try textRuns(gpa, h.canvas.list);
+    defer gpa.free(runs);
+    try std.testing.expectEqual(@as(usize, 1), runs.len);
+    try std.testing.expect(runs[0].len < full.len);
+    try std.testing.expect(std.mem.endsWith(u8, runs[0], markFor(ro.font)));
+    try std.testing.expect(ro.para.?.width <= 120);
+    try std.testing.expectEqualStrings(full, ro.base.semantics_label);
+}
+
+test "an ellipsis Text that fits is painted whole" {
+    const gpa = std.testing.allocator;
+    var h = try phantom.testing.mount(gpa, blk: {
+        const t = Text{ .text = "Hi", .size = 16, .overflow = .ellipsis };
+        break :blk t.widget();
+    });
+    defer h.deinit();
+    try h.pump();
+    const runs = try textRuns(gpa, h.canvas.list);
+    defer gpa.free(runs);
+    try std.testing.expectEqualStrings("Hi", runs[0]);
+}
+
+test "an ellipsis never cuts inside an emoji or a combining mark" {
+    const gpa = std.testing.allocator;
+    const samples = [_][]const u8{
+        "\u{1F600}\u{1F600}\u{1F600}\u{1F600}\u{1F600}\u{1F600}\u{1F600}\u{1F600}\u{1F600}\u{1F600}",
+        "e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}",
+        "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+    };
+    for (samples) |sample| {
+        var h = try phantom.testing.mount(gpa, blk: {
+            const t = Text{ .text = sample, .size = 16, .overflow = .ellipsis };
+            break :blk t.widget();
+        });
+        defer h.deinit();
+        h.viewport = .{ .width = 50, .height = 200 };
+        try h.pump();
+        const ro: *RenderText = @fieldParentPtr("base", h.root.render_object.?);
+        const shown = ro.painted();
+        const mark = markFor(ro.font);
+        try std.testing.expect(std.mem.endsWith(u8, shown, mark));
+        try std.testing.expect(std.unicode.utf8ValidateSlice(shown));
+        const kept = shown[0 .. shown.len - mark.len];
+        var at: usize = 0;
+        while (at < kept.len) at = phantom.text.grapheme.nextBoundary(sample, at);
+        try std.testing.expectEqual(kept.len, at);
+    }
+}
+
+test "the default overflow paints the same text as before" {
+    const gpa = std.testing.allocator;
+    const full = "a string far longer than the box it is given";
+    var h = try phantom.testing.mount(gpa, blk: {
+        const t = Text{ .text = full, .size = 16 };
+        break :blk t.widget();
+    });
+    defer h.deinit();
+    h.viewport = .{ .width = 120, .height = 200 };
+    try h.pump();
+    const runs = try textRuns(gpa, h.canvas.list);
+    defer gpa.free(runs);
+    try std.testing.expectEqual(@as(usize, 1), runs.len);
+    try std.testing.expectEqualStrings(full, runs[0]);
+}
+
+test "max_lines keeps that many wrapped lines and ends the last in an ellipsis" {
+    const gpa = std.testing.allocator;
+    var h = try phantom.testing.mount(gpa, blk: {
+        const t = Text{ .text = "one two three four five six seven eight", .size = 16, .wrap = true, .overflow = .ellipsis, .max_lines = 2 };
+        break :blk t.widget();
+    });
+    defer h.deinit();
+    h.viewport = .{ .width = 100, .height = 400 };
+    try h.pump();
+    const ro: *RenderText = @fieldParentPtr("base", h.root.render_object.?);
+    const runs = try textRuns(gpa, h.canvas.list);
+    defer gpa.free(runs);
+    try std.testing.expectEqual(@as(usize, 2), runs.len);
+    try std.testing.expect(std.mem.endsWith(u8, runs[1], markFor(ro.font)));
+    try std.testing.expect(ro.para.?.lines[1].width <= 100);
+}
+
+test "a wrapping ellipsis Text cuts a word wider than the line and never breaks it" {
+    const gpa = std.testing.allocator;
+    var h = try phantom.testing.mount(gpa, blk: {
+        const t = Text{ .text = "Supercalifragilisticexpialidocious", .size = 16, .wrap = true, .overflow = .ellipsis };
+        break :blk t.widget();
+    });
+    defer h.deinit();
+    h.viewport = .{ .width = 100, .height = 400 };
+    try h.pump();
+    const ro: *RenderText = @fieldParentPtr("base", h.root.render_object.?);
+    const runs = try textRuns(gpa, h.canvas.list);
+    defer gpa.free(runs);
+    try std.testing.expectEqual(@as(usize, 1), runs.len);
+    try std.testing.expect(std.mem.endsWith(u8, runs[0], markFor(ro.font)));
+    try std.testing.expect(ro.para.?.width <= 100);
+}
+
+test "the web tree carries the shortened text of an ellipsis Text" {
+    const gpa = std.testing.allocator;
+    const full = "a string far longer than the box it is given";
+    var h = try phantom.testing.mount(gpa, blk: {
+        const t = Text{ .text = full, .size = 16, .overflow = .ellipsis };
+        break :blk t.widget();
+    });
+    defer h.deinit();
+    h.viewport = .{ .width = 120, .height = 200 };
+    try h.pump();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const tree = try phantom.backend.vdom.build(arena.allocator(), h.canvas.list, .{ .width = 120, .height = 200 }, geom.Color.rgb(0, 0, 0), null);
+    const ro: *RenderText = @fieldParentPtr("base", h.root.render_object.?);
+    try std.testing.expectEqual(@as(usize, 1), tree.root.children.len);
+    const node = tree.root.children[0];
+    try std.testing.expect(node.text.len < full.len);
+    try std.testing.expect(std.mem.endsWith(u8, node.text, markFor(ro.font)));
 }
