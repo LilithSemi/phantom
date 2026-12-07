@@ -307,6 +307,7 @@ pub const Button = struct {
         ro.radius = self.radius orelse if (theme.controls.radius != (theme_mod.ControlStyle{}).radius) theme.controls.radius else theme.shape.full;
         ro.focus_color = if (self.variant == .primary and theme.roles.focus == null) theme.onPrimaryFill() else theme.color(.focus);
         ro.focus_width = theme.controls.focus_width;
+        ro.content.wrap_slack = self.padding.right;
         const on_surface = theme.color(.on_surface);
         const clear: geom.Color = .{ .r = on_surface.r, .g = on_surface.g, .b = on_surface.b, .a = 0 };
         const hovered: theme_mod.State = .{ .hovered = true };
@@ -1122,4 +1123,44 @@ test "a short Button label stays on one line" {
     h.viewport = .{ .width = 224, .height = 200 };
     try h.pump();
     try std.testing.expectEqual(@as(usize, 1), textRuns(h.canvas.list));
+}
+
+fn railLabels(gpa: std.mem.Allocator, label: []const u8, rail: f32) !struct { lines: usize, broke: bool } {
+    const text = phantom.Text{ .text = label };
+    const button = Button{ .variant = .secondary, .padding = phantom.LogicalEdgeInsets.symmetric(12, 8), .child = text.widget() };
+    const row = phantom.Row(.{ .children = &.{
+        (phantom.Expanded(.{ .child = button.widget() })).widget(),
+        (phantom.Expanded(.{ .child = (phantom.Padding{ .insets = .{ .left = 8 }, .child = (phantom.Text{ .text = "" }).widget() }).widget() })).widget(),
+    } });
+    const box = phantom.SizedBox{ .width = rail, .child = row.widget() };
+    var h = try testing.mount(gpa, box.widget());
+    defer h.deinit();
+    h.viewport = .{ .width = rail, .height = 200 };
+    try h.pump();
+    var n: usize = 0;
+    var broke = false;
+    for (h.canvas.list.primitives.items) |p| switch (p) {
+        .text => |t| {
+            n += 1;
+            if (t.text.len < label.len and std.mem.indexOfScalar(u8, label, ' ') == null) broke = true;
+        },
+        else => {},
+    };
+    return .{ .lines = n, .broke = broke };
+}
+
+test "a one word label that only misses the padded width keeps its line" {
+    const r = try railLabels(std.testing.allocator, "Sessions", 232);
+    try std.testing.expectEqual(@as(usize, 1), r.lines);
+    try std.testing.expect(!r.broke);
+}
+
+test "a label with spaces still wraps on spaces in a narrow box" {
+    const r = try railLabels(std.testing.allocator, "New client-hosted session", 232);
+    try std.testing.expect(r.lines > 1);
+}
+
+test "a word far wider than the box still breaks as a last resort" {
+    const r = try railLabels(std.testing.allocator, "Supercalifragilisticexpialidocious", 232);
+    try std.testing.expect(r.lines > 1);
 }

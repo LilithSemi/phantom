@@ -31,6 +31,8 @@ const RenderText = struct {
     /// change the height of every existing `Text` that happens to sit in a
     /// narrow box, and a layout that was correct would quietly grow a row.
     wrap: bool = false,
+    /// Logical width a word may run past the wrap width before it breaks mid-word.
+    wrap_slack: f32 = 0,
     para: ?text_layout.Paragraph = null,
     /// Points at `BuildOwner.text_metrics`, which outlives every element in the tree.
     /// A pointer and not a copy, so a resize that changes the cell size reaches the
@@ -53,6 +55,14 @@ const RenderText = struct {
         }
     }
 
+    fn breaksWord(self: *const RenderText, p: text_layout.Paragraph) bool {
+        for (p.lines) |l| {
+            if (l.end >= self.text.len) continue;
+            if (self.text[l.end] != ' ' and self.text[l.end] != '\n') return true;
+        }
+        return false;
+    }
+
     fn layoutFn(base: *RenderObject, c: layout_mod.BoxConstraints) geom.PhysicalSize {
         const self: *RenderText = @fieldParentPtr("base", base);
         if (self.para) |*p| {
@@ -63,7 +73,7 @@ const RenderText = struct {
         // A zero width tells `layoutParagraph` not to wrap, which is exactly
         // what an unwrapped Text wants and what an unbounded constraint means.
         const wrap_width: f32 = if (self.wrap) c.max_width else 0;
-        const p = text_layout.layoutParagraph(
+        var p = text_layout.layoutParagraph(
             self.gpa,
             self.font,
             self.text,
@@ -73,6 +83,26 @@ const RenderText = struct {
         ) catch {
             return c.constrain(.{ .width = 0, .height = 0 });
         };
+        if (wrap_width > 0 and self.wrap_slack > 0 and self.breaksWord(p)) {
+            // A word that only just misses the width keeps its line and runs
+            // into the padding. A word that still misses breaks as before.
+            if (text_layout.layoutParagraph(
+                self.gpa,
+                self.font,
+                self.text,
+                self.physical_size,
+                self.text_metrics.*,
+                wrap_width + self.wrap_slack * c.scale,
+            )) |wide| {
+                if (self.breaksWord(wide)) {
+                    var w = wide;
+                    w.deinit(self.gpa);
+                } else {
+                    p.deinit(self.gpa);
+                    p = wide;
+                }
+            } else |_| {}
+        }
         self.para = p;
         return c.constrain(.{ .width = p.width, .height = p.height });
     }
@@ -141,13 +171,14 @@ pub const Text = struct {
 
     // Resolve font/size/color from an optional parent element chain or the owner default theme.
     // Explicit fields on Text always win; null fields fall back to the theme.
-    fn resolve(self: *const Text, parent: ?*Element, bctx: *phantom.BuildContext) struct { font: *Font, size: f32, color: geom.Color, wrap: bool } {
+    fn resolve(self: *const Text, parent: ?*Element, bctx: *phantom.BuildContext) struct { font: *Font, size: f32, color: geom.Color, wrap: bool, wrap_slack: f32 } {
         const td = phantom.inheritedOf(parent, theme_mod.ThemeData) orelse theme_mod.defaultTheme(bctx.owner);
         return .{
             .font = self.font orelse td.body_font,
             .size = self.size orelse td.text_size,
             .color = self.color orelse if (phantom.inheritedOf(parent, theme_mod.ContentColor)) |content| content.color else td.text_color,
             .wrap = self.wrap or if (phantom.inheritedOf(parent, theme_mod.ContentColor)) |content| content.wrap else false,
+            .wrap_slack = if (phantom.inheritedOf(parent, theme_mod.ContentColor)) |content| content.wrap_slack else 0,
         };
     }
 
@@ -177,6 +208,7 @@ pub const Text = struct {
             .size = r.size,
             .color = r.color,
             .wrap = r.wrap,
+            .wrap_slack = r.wrap_slack,
             .text_metrics = &bctx.owner.text_metrics,
         };
         ro.installHeading(self.heading_level);
@@ -210,6 +242,7 @@ pub const Text = struct {
         ro.size = r.size;
         ro.color = r.color;
         ro.wrap = r.wrap;
+        ro.wrap_slack = r.wrap_slack;
         // Dropped rather than re-laid out here: the next layout rebuilds it,
         // and it cannot be rebuilt now because the constraints are not known.
         if (ro.para) |*p| {
