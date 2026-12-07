@@ -182,7 +182,7 @@ try {
   for (const label of ['Dark', 'Light', 'High contrast']) await accessible('radio', label);
   assert.equal(await evaluate(() => {
     const colors = new Set([...document.querySelectorAll('div')].map(node => getComputedStyle(node).backgroundColor));
-    return ['rgb(241, 244, 250)', 'rgb(255, 255, 255)', 'rgb(17, 17, 17)'].every(color => colors.has(color));
+    return ['rgb(241, 244, 250)', 'rgb(255, 255, 255)', 'rgb(255, 238, 96)'].every(color => colors.has(color));
   }), true);
   await capture('desktop-themes');
   await evaluate(() => document.querySelector('[role="radio"][aria-label="Dark"]').focus({ preventScroll: true }));
@@ -393,7 +393,7 @@ try {
 
   const nameFieldWidth = () => evaluate(() => [...document.querySelectorAll('div')].find(node => {
     const style = getComputedStyle(node);
-    return style.borderTopColor === 'rgb(84, 92, 126)' && style.borderTopWidth === '1px'
+    return style.borderTopColor === 'rgb(55, 60, 82)' && style.borderTopWidth === '1px'
       && Math.round(node.getBoundingClientRect().height) === 45;
   })?.getBoundingClientRect().width);
   await open('/input', 390, 780);
@@ -1740,6 +1740,47 @@ try {
   await evaluate(() => document.querySelector('button[aria-label="Reset accent"]').click());
   await waitFor(() => document.querySelector('[role="status"]')?.textContent === 'Default accent restored.',
     'resetting the accent to restore the palette default');
+
+  await open('/actions', 1240, 760);
+  // The point sits in the button padding because a label div above the fill takes the hover.
+  const addCenter = (await evaluate(() => {
+    const label = [...document.querySelectorAll('div')].find(node => node.childElementCount === 0 && node.textContent === 'Add');
+    const rect = label.getBoundingClientRect();
+    return [rect.left - 10, rect.top + rect.height / 2].map(Math.round).join(',');
+  })).split(',').map(Number);
+  const fillsAt = ([x, y]) => evaluate(`() => [...document.querySelectorAll('div')].filter(node => {
+    const rect = node.getBoundingClientRect();
+    return rect.left <= ${x} && ${x} <= rect.right && rect.top <= ${y} && ${y} <= rect.bottom;
+  }).map(node => getComputedStyle(node).backgroundColor).join('|')`);
+  const rest = await fillsAt(addCenter);
+  const pointer = actions => run('input.performActions', {
+    context,
+    actions: [{ type: 'pointer', id: 'mouse', parameters: { pointerType: 'mouse' }, actions }],
+  });
+  await pointer([{ type: 'pointerMove', x: addCenter[0] - 3, y: addCenter[1] }, { type: 'pointerMove', x: addCenter[0], y: addCenter[1], duration: 50 }]);
+  await delay(200);
+  const hovered = await fillsAt(addCenter);
+  assert.notEqual(hovered, rest, 'a hovered button should change its fill');
+  await pointer([{ type: 'pointerDown', button: 0 }]);
+  const pressed = await fillsAt(addCenter);
+  assert.notEqual(pressed, hovered, 'a pressed button should change its fill again');
+  await pointer([{ type: 'pointerUp', button: 0 }, { type: 'pointerMove', x: 4, y: 4 }]);
+
+  async function scrollToText(text) {
+    await evaluate(`() => {
+      const node = [...document.querySelectorAll('div')].find(div => div.childElementCount === 0 && div.textContent === ${JSON.stringify(text)});
+      node.scrollIntoView({ block: 'start' });
+    }`);
+    await evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  }
+  await open('/themes', 1240, 760);
+  await scrollToText('Tonal roles and their on colors');
+  await capture('desktop-tonal-roles');
+  await scrollToText('Elevation e0 to e5');
+  await capture('desktop-elevation');
+  await open('/decoration', 1240, 760);
+  await scrollToText('Backdrop blur behind a translucent surface');
+  await capture('desktop-blur');
 
   await run('session.end');
   await mkdir(update ? baselines : results, { recursive: true });

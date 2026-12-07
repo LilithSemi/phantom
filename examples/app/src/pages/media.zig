@@ -369,6 +369,7 @@ const MediaPage = struct {
                     .id = photo.id,
                     .label = photo.title,
                     .variant = .secondary,
+                    .radius = phantom.Theme.of(b).shape.m,
                     .padding = .all(10),
                     .on_tap = Trigger.open,
                     .ctx = &s.buttons[index],

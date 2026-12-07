@@ -14,6 +14,9 @@ const scenes = .{
     .{ "/scrolling", desktop, "nested-scrolling", captureScrolling },
     .{ "/settings", desktop, "settings-dialog-focus", captureSettings },
     .{ "/input", compact, "compact-drawer-focus", captureDrawer },
+    .{ "/themes", desktop, "desktop-tonal-roles", captureTonalRoles },
+    .{ "/themes", desktop, "desktop-elevation", captureElevation },
+    .{ "/decoration", desktop, "desktop-blur", captureBlur },
 };
 
 const Gallery = struct {
@@ -106,6 +109,18 @@ fn captureDrawer(harness: *phantom.testing.Harness) !void {
         if (region.viewport.width == dialog.bounds.width and region.offset.y > 0) return;
     }
     return error.DrawerDidNotScroll;
+}
+
+fn captureTonalRoles(harness: *phantom.testing.Harness) !void {
+    try harness.scrollAt(.{ .x = 600, .y = 400 }, 0, 700);
+}
+
+fn captureElevation(harness: *phantom.testing.Harness) !void {
+    try harness.scrollAt(.{ .x = 600, .y = 400 }, 0, 1300);
+}
+
+fn captureBlur(harness: *phantom.testing.Harness) !void {
+    try harness.scrollAt(.{ .x = 600, .y = 400 }, 0, 1300);
 }
 
 fn capture(

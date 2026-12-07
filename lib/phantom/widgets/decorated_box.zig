@@ -33,12 +33,14 @@ const RenderDecoratedBox = struct {
 
     fn layoutFn(base: *RenderObject, c: layout.BoxConstraints) geom.PhysicalSize {
         const self: *RenderDecoratedBox = @fieldParentPtr("base", base);
-        self.physical_radius = self.radius * c.scale;
+        const size = if (self.child) |ch| ch.layout(c) else c.constrain(geom.PhysicalSize.zero);
+        // A radius larger than half the short side draws nothing on some backends.
+        const limit = @min(size.width, size.height) / 2;
+        self.physical_radius = @min(self.radius * c.scale, limit);
         self.scale = c.scale;
         self.physical_border = self.border_width * c.scale;
-        self.physical_corners = if (self.corners) |k| .{ .tl = k.tl * c.scale, .tr = k.tr * c.scale, .br = k.br * c.scale, .bl = k.bl * c.scale } else null;
-        if (self.child) |ch| return ch.layout(c); // proxy: pass constraints, size to child
-        return c.constrain(geom.PhysicalSize.zero);
+        self.physical_corners = if (self.corners) |k| .{ .tl = @min(k.tl * c.scale, limit), .tr = @min(k.tr * c.scale, limit), .br = @min(k.br * c.scale, limit), .bl = @min(k.bl * c.scale, limit) } else null;
+        return size;
     }
     fn paintFn(base: *RenderObject, cv: *Canvas, offset: geom.PhysicalOffset) anyerror!void {
         const self: *RenderDecoratedBox = @fieldParentPtr("base", base);
@@ -364,4 +366,23 @@ test "DecoratedBox with a blur draws it after the shadows and before the fill" {
     try std.testing.expectEqual(el.render_object.?.size.width, blur.rect.width);
     try std.testing.expectEqual(@as(f32, 0), blur.tint.a);
     try std.testing.expectEqual(phantom.Color.rgb(0, 0, 1), prims[3].rrect.color);
+}
+
+test "DecoratedBox limits a huge radius to half its short side" {
+    const gpa = std.testing.allocator;
+    var sink = phantom.FaultSink{};
+    var owner = phantom.BuildOwner{ .gpa = gpa, .sink = &sink };
+    defer owner.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var bctx = phantom.BuildContext{ .arena = arena.allocator(), .owner = &owner };
+    const box = phantom.ColoredBox{ .color = phantom.Color.rgb(1, 0, 0), .radius = 0 };
+    var db = DecoratedBox{ .color = phantom.Color.rgb(0, 0, 1), .radius = 9999, .child = box.widget() };
+    const el = try db.widget().mount(&bctx, null);
+    defer el.deinit(gpa);
+    _ = el.render_object.?.layout(layout.BoxConstraints.tightScaled(.{ .width = 80, .height = 40 }, 2));
+    var canvas = phantom.Canvas.init(gpa);
+    defer canvas.deinit();
+    try el.render_object.?.paint(&canvas, phantom.PhysicalOffset.zero);
+    try std.testing.expectEqual(@as(f32, 20), canvas.list.primitives.items[0].rrect.radius);
 }
