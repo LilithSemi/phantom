@@ -231,12 +231,14 @@ pub const TreeView = struct {
                 const entry = tree.entries[s.row.index];
                 const selected = tree.selected == s.row.index;
                 const theme = phantom.Theme.of(b);
+                var clear = theme.color(.on_surface);
+                clear.a = 0;
                 const symbol = if (entry.item.expanded) |expanded| (if (expanded) "▾" else "▸") else "·";
                 const indicator = b.new(phantom.SizedBox{
                     .width = 24,
                     .child = b.new(phantom.Center(.{ .child = b.new(phantom.Text{
                         .text = symbol,
-                        .color = theme.colors.fg_muted,
+                        .color = theme.color(.on_surface_variant),
                     }).widget() })).widget(),
                 }).widget();
                 const row = b.new(phantom.Row(.{
@@ -245,7 +247,7 @@ pub const TreeView = struct {
                         indicator,
                         b.new(phantom.Expanded(.{ .child = b.new(phantom.ClipRRect{
                             .radius = 0,
-                            .child = b.new(phantom.Text{ .text = entry.item.label }).widget(),
+                            .child = b.new(phantom.Text{ .text = entry.item.label, .color = if (selected) theme.color(.on_secondary_container) else null }).widget(),
                         }).widget() })).widget(),
                     }),
                 })).widget();
@@ -269,10 +271,9 @@ pub const TreeView = struct {
                         .child = b.new(phantom.SizedBox{
                             .height = 44,
                             .child = b.new(phantom.DecoratedBox{
-                                .radius = 6,
-                                .color = if (selected) theme.color(.surface) else null,
-                                .border_width = if (selected) 1 else 0,
-                                .border_color = theme.color(.border),
+                                .radius = theme.shape.s,
+                                .color = if (selected) theme.color(.secondary_container) else null,
+                                .hover_color = phantom.theme.stateFill(if (selected) theme.color(.secondary_container) else clear, theme.color(.on_surface), .{ .hovered = true }),
                                 .child = b.new(phantom.Padding{
                                     .insets = .{ .left = 6 + 16 * @as(f32, @floatFromInt(@min(entry.level - 1, 8))), .right = 8 },
                                     .child = row,
@@ -327,4 +328,29 @@ test "TreeView hides collapsed descendants and restores focus to their visible a
     try std.testing.expectEqual(@as(?usize, 1), nodes[1].properties.tree_level);
     try std.testing.expectEqual(@as(?bool, false), nodes[1].properties.expanded);
     try h.expectNoFaults();
+}
+
+test "the selected tree row is a secondary container without a border" {
+    const Fixture = struct {
+        fn select(_: *anyopaque, _: usize) void {}
+        fn expand(_: *anyopaque, _: usize, _: bool) void {}
+    };
+    var items = [_]TreeView.Item{
+        .{ .id = "root", .label = "Root", .expanded = true },
+        .{ .id = "file", .label = "File", .parent = 0 },
+    };
+    const config: TreeView = .{ .label = "Files", .items = &items, .selected = 1, .on_select = Fixture.select, .on_expand = Fixture.expand, .ctx = undefined };
+    var h = try phantom.testing.mount(std.testing.allocator, config.widget());
+    defer h.deinit();
+    try h.pump();
+    const theme = phantom.theme.defaultTheme(h.owner);
+    var chosen: usize = 0;
+    for (h.canvas.list.primitives.items) |p| switch (p) {
+        .rrect => |r| if (std.meta.eql(r.color, theme.color(.secondary_container))) {
+            chosen += 1;
+            try std.testing.expectEqual(@as(f32, 0), r.stroke_width);
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 1), chosen);
 }

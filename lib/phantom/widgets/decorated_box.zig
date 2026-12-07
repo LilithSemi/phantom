@@ -16,6 +16,7 @@ const RenderDecoratedBox = struct {
     color: ?geom.Color,
     radius: f32, // logical
     border_color: ?geom.Color,
+    hover_color: ?geom.Color = null,
     border_width: f32, // logical
     physical_radius: f32 = 0,
     physical_border: f32 = 0,
@@ -47,6 +48,7 @@ const RenderDecoratedBox = struct {
             .rect = rect,
             .radius = self.physical_radius,
             .color = if (gradient) |g| g.colorAt(0.5) else self.color.?,
+            .hover_color = self.hover_color,
             .gradient = gradient,
             .corners = self.physical_corners,
         });
@@ -87,6 +89,8 @@ pub const DecoratedBox = struct {
     gradient: ?dl.Gradient = null,
     /// Logical radii for each corner in place of `radius`, for the fill and the border.
     corners: ?dl.CornerRadii = null,
+    /// Fill while the pointer is over the box. Only the DOM backend shows it.
+    hover_color: ?geom.Color = null,
     /// Shadows drawn under the fill. `e0` draws none.
     elevation: phantom.theme.Elevation = .e0,
     child: Widget,
@@ -123,6 +127,7 @@ pub const DecoratedBox = struct {
             .border_width = self.border_width,
             .corners = self.corners,
         };
+        ro.hover_color = self.hover_color;
         ro.setGradient(self.gradient);
         self.applyElevation(ro, parent, bctx);
         const el = gpa.create(Element) catch |e| {
@@ -151,6 +156,7 @@ pub const DecoratedBox = struct {
         ro.border_color = self.border_color;
         ro.border_width = self.border_width;
         ro.corners = self.corners;
+        ro.hover_color = self.hover_color;
         ro.setGradient(self.gradient);
         self.applyElevation(ro, el.parent, bctx);
         el.child = try el.updateChild(el.child, self.child, bctx);

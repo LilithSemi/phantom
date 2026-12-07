@@ -506,13 +506,14 @@ pub const DataTable = struct {
             const theme = phantom.Theme.of(b);
             const title = s.noticeTitle();
             var items: [4]phantom.Widget = undefined;
-            items[0] = b.new(phantom.Text{ .text = title, .color = theme.colors.fg_muted, .wrap = true }).widget();
+            items[0] = b.new(phantom.Text{ .text = title, .color = theme.color(.on_surface_variant), .wrap = true }).widget();
             var len: usize = 1;
             var buffer: [96]u8 = undefined;
             const clear = s.load_state == .ready and s.filter != null and s.query.len != 0;
             if (clear or (s.load_state == .failed and s.on_retry != null)) {
                 items[len] = b.new(phantom.Button{
-                    .variant = .secondary,
+                    .variant = .tonal,
+                    .radius = theme.shape.full,
                     .id = try b.arena.dupe(u8, s.controlId(&buffer, if (clear) .clear else .retry)),
                     .on_tap = if (clear) clearFilter else retry,
                     .ctx = s,
@@ -525,7 +526,7 @@ pub const DataTable = struct {
                 for (s.columns, bars) |column, *bar| {
                     bar.* = weighted(b, column, b.new(phantom.Padding{
                         .insets = .symmetric(10, 0),
-                        .child = b.new(phantom.ColoredBox{ .color = theme.color(.border), .radius = 4 }).widget(),
+                        .child = b.new(phantom.ColoredBox{ .color = theme.color(.outline_variant), .radius = 4 }).widget(),
                     }).widget());
                 }
                 const line = b.new(phantom.SizedBox{
@@ -606,7 +607,7 @@ pub const DataTable = struct {
             }).widget();
             const sticky_header = b.new(phantom.SizedBox{
                 .height = s.row_height,
-                .child = b.new(phantom.DecoratedBox{ .color = theme.color(.surface), .child = header_row }).widget(),
+                .child = b.new(phantom.DecoratedBox{ .color = theme.color(.surface_low), .child = header_row }).widget(),
             }).widget();
             children[len] = b.new(phantom.Expanded(.{ .child = b.new(phantom.Focus{
                 .enabled = false,
@@ -632,7 +633,7 @@ pub const DataTable = struct {
             if (s.row_selection) {
                 var status_buffer: [64]u8 = undefined;
                 const status = s.selectionStatus(&status_buffer);
-                children[len] = b.new(phantom.SizedBox{ .height = 28, .child = cellText(b, try b.arena.dupe(u8, status)) }).widget();
+                children[len] = b.new(phantom.SizedBox{ .height = 28, .child = cellText(b, try b.arena.dupe(u8, status), null) }).widget();
                 len += 1;
             }
             return b.new(phantom.SizedBox{
@@ -647,7 +648,7 @@ fn weighted(b: *phantom.BuildContext, column: DataTable.Column, child: phantom.W
     return b.new(phantom.Expanded(.{ .flex = @max(1, column.weight), .child = child })).widget();
 }
 
-fn cellText(b: *phantom.BuildContext, text: []const u8) phantom.Widget {
+fn cellText(b: *phantom.BuildContext, text: []const u8, color: ?phantom.Color) phantom.Widget {
     const theme = phantom.Theme.of(b);
     return b.new(phantom.Padding{
         .insets = .symmetric(10, 0),
@@ -655,7 +656,7 @@ fn cellText(b: *phantom.BuildContext, text: []const u8) phantom.Widget {
             .alignment = .center_left,
             .child = b.new(phantom.ClipRRect{
                 .radius = 0,
-                .child = b.new(phantom.Text{ .text = text, .size = theme.typography.label }).widget(),
+                .child = b.new(phantom.Text{ .text = text, .size = theme.typography.label, .color = color }).widget(),
             }).widget(),
         }).widget(),
     }).widget();
@@ -691,7 +692,7 @@ const Header = struct {
             if (column.compare == null) return b.new(phantom.Focus{
                 .enabled = false,
                 .semantics = .{ .role = .column_header, .header = .{ .index = s.config.column } },
-                .child = cellText(b, column.label),
+                .child = cellText(b, column.label, null),
             }).widget();
             const label = if (s.config.table.sort) |sort|
                 (if (sort.column == s.config.column)
@@ -701,7 +702,8 @@ const Header = struct {
             else
                 column.label;
             return b.new(phantom.Button{
-                .variant = .secondary,
+                .variant = .text,
+                .radius = phantom.Theme.of(b).shape.xs,
                 .column_header = .{
                     .index = s.config.column,
                     .sort = if (s.config.table.sort) |sort|
@@ -712,7 +714,7 @@ const Header = struct {
                 .padding = .{},
                 .on_tap = tap,
                 .ctx = s,
-                .child = cellText(b, label),
+                .child = cellText(b, label, null),
             }).widget();
         }
     };
@@ -770,7 +772,10 @@ const Row = struct {
             const contents = b.new(phantom.Row(.{ .cross = .stretch, .children = cells }));
             const selected = table.rowSelected(s.record, s.index);
             const active = table.active_record == s.record;
-            const stripe = if (s.index % 2 == 0) theme.colors.bg_dark else theme.colors.bg;
+            const stripe = if (s.index % 2 == 0) theme.color(.surface_low) else theme.surfaceFill(.background);
+            const chosen = selected or active;
+            const base = if (active) phantom.Color.mix(theme.color(.secondary_container), theme.color(.primary), 0.25) else if (selected) theme.color(.secondary_container) else stripe;
+            const on = if (chosen) theme.color(.on_secondary_container) else theme.color(.on_surface);
             return b.new(phantom.Focus{
                 .enabled = false,
                 .semantics = .{
@@ -781,7 +786,8 @@ const Row = struct {
                     .selected = if (table.row_selection) selected else null,
                 },
                 .child = b.new(phantom.DecoratedBox{
-                    .color = if (active) phantom.Color.mix(stripe, theme.color(.focus), 0.30) else if (selected) phantom.Color.mix(stripe, theme.color(.focus), 0.22) else stripe,
+                    .color = base,
+                    .hover_color = phantom.theme.stateFill(base, on, .{ .hovered = true }),
                     .child = contents.widget(),
                 }).widget(),
             }).widget();
@@ -887,7 +893,8 @@ const Cell = struct {
             const table = row.table;
             const theme = phantom.Theme.of(b);
             const value = s.name.text orelse "";
-            const content = cellText(b, value);
+            const chosen = table.rowSelected(row.record, row.index) or table.active_record == row.record;
+            const content = cellText(b, value, if (chosen) theme.color(.on_secondary_container) else null);
             const child = if (table.on_row_activate != null) b.new(phantom.GestureDetector{
                 .on_tap = activate,
                 .ctx = s,
@@ -1228,4 +1235,47 @@ test "DataTable replaces unavailable rows and announces each load transition onc
         try std.testing.expectEqual(sequence, h.owner.announcement.sequence);
     }
     try h.expectNoFaults();
+}
+
+test "DataTable rows use the tonal selection and hover state layers and the header is surface_low" {
+    const Fixture = struct {
+        fn cell(_: *anyopaque, b: *phantom.BuildContext, record: usize, _: usize) []const u8 {
+            return b.arena.print("Record {d}", .{record}) catch unreachable;
+        }
+    };
+    var ctx: u8 = 0;
+    const table = DataTable{
+        .columns = &.{.{ .label = "Record" }},
+        .count = 3,
+        .height = 200,
+        .cell = Fixture.cell,
+        .ctx = &ctx,
+        .row_selection = true,
+        .active_record = 1,
+    };
+    var h = try phantom.testing.mount(std.testing.allocator, table.widget());
+    defer h.deinit();
+    h.viewport = .{ .width = 300, .height = 200 };
+    try h.pump();
+    try h.pump();
+    const theme = phantom.theme.defaultTheme(h.owner);
+    var header = false;
+    var hover: usize = 0;
+    var active_text: ?phantom.Color = null;
+    var plain_text: ?phantom.Color = null;
+    for (h.canvas.list.primitives.items) |p| switch (p) {
+        .rrect => |r| {
+            if (std.meta.eql(r.color, theme.color(.surface_low))) header = true;
+            if (r.hover_color != null) hover += 1;
+        },
+        .text => |t| {
+            if (std.mem.eql(u8, t.text, "Record 1")) active_text = t.color;
+            if (std.mem.eql(u8, t.text, "Record 0")) plain_text = t.color;
+        },
+        else => {},
+    };
+    try std.testing.expect(header);
+    try std.testing.expect(hover >= 3);
+    try std.testing.expectEqual(theme.color(.on_secondary_container), active_text.?);
+    try std.testing.expectEqual(theme.text_color, plain_text.?);
 }

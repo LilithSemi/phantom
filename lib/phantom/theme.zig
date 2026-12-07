@@ -824,3 +824,14 @@ test "withPalette keeps an elevation outline that was set by hand" {
     t.elevation_outline = true;
     try std.testing.expect(t.withPalette(.light).elevation_outline);
 }
+
+test "error helper text keeps 4.5 contrast on the field fill in every palette" {
+    var sink = FaultSink{};
+    var owner = BuildOwner{ .gpa = std.testing.allocator, .sink = &sink };
+    defer owner.deinit();
+    for (std.enums.values(Palette)) |palette| {
+        const t = themeFor(&owner, palette);
+        const fill = t.color(.surface_low);
+        try std.testing.expect(t.color(.on_error_container).contrastRatio(fill) >= 4.5);
+    }
+}

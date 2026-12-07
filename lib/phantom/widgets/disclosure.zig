@@ -106,7 +106,8 @@ pub const Disclosure = struct {
             var buffer: [32]u8 = undefined;
             const toggle = b.new(phantom.Button{
                 .id = try b.arena.dupe(u8, s.toggleId(&buffer)),
-                .variant = .secondary,
+                .variant = .text,
+                .radius = theme.shape.m,
                 .padding = .symmetric(14, 10),
                 .disclosure = .{ .id = s.relation_id, .expanded = s.expanded },
                 .on_tap = activate,
@@ -115,7 +116,7 @@ pub const Disclosure = struct {
                     b.new(phantom.Icon{
                         .id = if (s.expanded) .chevron_down else .chevron_right,
                         .size = 14,
-                        .color = theme.accent,
+                        .color = theme.color(.primary),
                     }).widget(),
                     b.new(phantom.Text{ .text = label, .wrap = true }).widget(),
                 }) })).widget(),
