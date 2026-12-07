@@ -305,22 +305,22 @@ pub const Button = struct {
         ro.on_tap = self.on_tap;
         ro.user_ctx = self.ctx;
         ro.radius = self.radius orelse if (theme.controls.radius != (theme_mod.ControlStyle{}).radius) theme.controls.radius else theme.shape.full;
-        ro.focus_color = theme.color(.focus);
+        ro.focus_color = if (self.variant == .primary and theme.roles.focus == null) theme.onPrimaryFill() else theme.color(.focus);
         ro.focus_width = theme.controls.focus_width;
         const on_surface = theme.color(.on_surface);
         const clear: geom.Color = .{ .r = on_surface.r, .g = on_surface.g, .b = on_surface.b, .a = 0 };
         const hovered: theme_mod.State = .{ .hovered = true };
         const pressed: theme_mod.State = .{ .pressed = true };
-        ro.disabled_color = theme.roles.disabled orelse switch (self.variant) {
+        ro.disabled_color = if (self.variant == .text) clear else theme.roles.disabled orelse switch (self.variant) {
             .primary, .tonal => theme_mod.stateFill(on_surface, on_surface, .{ .disabled = true }),
             .secondary => theme_mod.stateContent(on_surface, .{ .disabled = true }),
-            .text => clear,
+            .text => unreachable,
         };
         switch (self.variant) {
             .primary, .tonal => {
                 const filled = self.variant == .primary;
-                const base = if (filled) theme.roles.primary_action orelse theme.color(.primary) else theme.color(.secondary_container);
-                const on = if (filled) theme.roles.on_primary_action orelse theme.color(.on_primary) else theme.color(.on_secondary_container);
+                const base = if (filled) theme.primaryFill() else theme.color(.secondary_container);
+                const on = if (filled) theme.onPrimaryFill() else theme.color(.on_secondary_container);
                 ro.border_width = 0;
                 ro.base_color = base;
                 ro.content.color = on;
@@ -853,10 +853,10 @@ test "disabling a focused button clears its focused state so a stale ring cannot
     try std.testing.expect(!ro.focused);
 }
 
-test "gaining focus paints the button in its focused colour" {
+test "gaining focus paints an outline button ring in the focus role" {
     const gpa = std.testing.allocator;
     var leaf = phantom.ColoredBox{ .color = geom.Color.rgb(0, 0, 1) };
-    var b = Button{ .child = leaf.widget() };
+    var b = Button{ .variant = .secondary, .child = leaf.widget() };
     var h = try testing.mount(gpa, b.widget());
     defer h.deinit();
 
@@ -1029,4 +1029,48 @@ test "Button gives an Icon label its content color" {
         else => {},
     };
     return error.NoIcon;
+}
+
+test "the focus ring of a filled button is the on color so it shows against the fill" {
+    const gpa = std.testing.allocator;
+    var leaf = phantom.ColoredBox{ .color = geom.Color.rgb(0, 0, 1) };
+    const button = Button{ .child = leaf.widget() };
+    var h = try testing.mount(gpa, button.widget());
+    defer h.deinit();
+    const handlers = findFocus(h.root.renderObject().?) orelse return error.NoFocusHandlers;
+    handlers.on_focus_change.?(handlers.ctx, true);
+    try h.pump();
+    const theme = theme_mod.defaultTheme(h.owner);
+    const ring = h.canvas.list.primitives.items[1].rrect;
+    try std.testing.expectEqual(theme.color(.on_primary), ring.color);
+    try std.testing.expect(!std.meta.eql(ring.color, theme.color(.primary)));
+}
+
+test "a disabled text button stays clear even with a disabled role override" {
+    const gpa = std.testing.allocator;
+    var sink = phantom.FaultSink{};
+    var owner = phantom.BuildOwner{ .gpa = gpa, .sink = &sink };
+    defer owner.deinit();
+    _ = theme_mod.defaultTheme(&owner);
+    owner.default_theme.?.roles.disabled = geom.Color.rgb(0.4, 0.4, 0.4);
+    var leaf = phantom.ColoredBox{ .color = geom.Color.rgb(0, 0, 1) };
+    var canvas = phantom.Canvas.init(gpa);
+    defer canvas.deinit();
+    const el = try paintedButton(gpa, &owner, .{ .variant = .text, .enabled = false, .child = leaf.widget() }, &canvas);
+    defer el.deinit(gpa);
+    try std.testing.expectEqual(@as(f32, 0), (firstRRect(canvas.list) orelse return error.NoRRect).color.a);
+}
+
+test "a primary_action override alone gets a readable on color" {
+    const gpa = std.testing.allocator;
+    var sink = phantom.FaultSink{};
+    var owner = phantom.BuildOwner{ .gpa = gpa, .sink = &sink };
+    defer owner.deinit();
+    _ = theme_mod.defaultTheme(&owner);
+    const light_fill = geom.Color.rgb(1, 1, 0.8);
+    owner.default_theme.?.roles.primary_action = light_fill;
+    const theme = &owner.default_theme.?;
+    try std.testing.expectEqual(geom.Color.rgb(0, 0, 0), theme.onPrimaryFill());
+    theme.roles.on_primary_action = geom.Color.rgb(1, 0, 0);
+    try std.testing.expectEqual(geom.Color.rgb(1, 0, 0), theme.onPrimaryFill());
 }

@@ -172,7 +172,7 @@ const Option = struct {
             const color = if (!item.enabled)
                 theme.roles.disabled orelse phantom.theme.stateContent(on_surface, .{ .disabled = true })
             else if (checked)
-                theme.roles.primary_action orelse theme.color(.primary)
+                theme.primaryFill()
             else
                 theme.color(.outline);
             const label_color = if (item.enabled) on_surface else color;

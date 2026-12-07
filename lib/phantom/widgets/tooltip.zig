@@ -186,6 +186,7 @@ pub fn surface(b: *phantom.BuildContext, theme: *const phantom.ThemeData, messag
             .insets = .symmetric(10, 6),
             .child = b.new(phantom.Text{
                 .text = message,
+                .color = theme.color(.on_surface),
                 .size = theme.typography.caption,
                 .wrap = true,
             }).widget(),
@@ -210,4 +211,25 @@ test "tooltip surface is surface_high with the e1 shadows and small corners" {
     const fill = items[2].rrect;
     try std.testing.expectEqual(theme.color(.surface_high), fill.color);
     try std.testing.expectEqual(theme.shape.xs, fill.radius);
+}
+
+test "tooltip text is on_surface even inside a button" {
+    const button = phantom.Button{ .id = "target", .tooltip = "Hint", .child = (phantom.Text{ .text = "x" }).widget() };
+    var h = try phantom.testing.mount(std.testing.allocator, button.widget());
+    defer h.deinit();
+    try h.pump();
+    const theme = phantom.theme.defaultTheme(h.owner);
+    var b = phantom.BuildContext{ .arena = h.arena.allocator(), .owner = h.owner };
+    const visual = surface(&b, theme, "Hint");
+    const el = try visual.mount(&b, h.root);
+    defer el.deinit(h.gpa);
+    _ = el.renderObject().?.layout(phantom.BoxConstraints.tight(.{ .width = 100, .height = 30 }));
+    var canvas = phantom.Canvas.init(h.gpa);
+    defer canvas.deinit();
+    try el.renderObject().?.paint(&canvas, phantom.PhysicalOffset.zero);
+    for (canvas.list.primitives.items) |p| switch (p) {
+        .text => |t| return try std.testing.expectEqual(theme.color(.on_surface), t.color),
+        else => {},
+    };
+    return error.NoText;
 }

@@ -80,8 +80,11 @@ const RenderDecoratedBox = struct {
             self.gradient_angle = null;
             return;
         };
-        std.debug.assert(g.stops.len == 2);
-        @memcpy(&self.gradient_stops, g.stops);
+        if (g.stops.len < 2) {
+            self.gradient_angle = null;
+            return;
+        }
+        self.gradient_stops = .{ g.stops[0], g.stops[g.stops.len - 1] };
         self.gradient_angle = g.angle;
     }
     fn destroyFn(base: *RenderObject, gpa: std.mem.Allocator) void {
@@ -99,7 +102,7 @@ pub const DecoratedBox = struct {
     gradient: ?dl.Gradient = null,
     /// Logical radii for each corner in place of `radius`, for the fill and the border.
     corners: ?dl.CornerRadii = null,
-    /// Fill while the pointer is over the box. Only the DOM backend shows it.
+    /// Fill while the pointer is over the box. Only the DOM backend shows it, and there it replaces a gradient.
     hover_color: ?geom.Color = null,
     /// Shadows drawn under the fill. `e0` draws none.
     elevation: phantom.theme.Elevation = .e0,

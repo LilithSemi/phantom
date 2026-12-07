@@ -12,15 +12,15 @@ pub const GradientStop = struct { offset: f32, color: geom.Color };
 /// and 90 from left to right. The stops borrow storage for the frame.
 pub const Gradient = struct {
     angle: f32 = 180,
-    /// Two stops. The GPU backend puts the first at the start edge and the
-    /// second at the far edge.
+    /// Two or more stops. The first starts the gradient at the start edge and the
+    /// last ends it at the far edge, and a backend draws only those two.
     stops: []const GradientStop,
 
     /// The color at `offset` along the gradient line.
     pub fn colorAt(self: Gradient, offset: f32) geom.Color {
-        std.debug.assert(self.stops.len == 2);
+        if (self.stops.len == 0) return .{};
         const a = self.stops[0];
-        const b = self.stops[1];
+        const b = self.stops[self.stops.len - 1];
         if (offset <= a.offset) return a.color;
         if (offset >= b.offset) return b.color;
         return geom.Color.mix(a.color, b.color, (offset - a.offset) / (b.offset - a.offset));

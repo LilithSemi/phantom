@@ -291,7 +291,7 @@ pub const DatePicker = struct {
             const text = b.new(phantom.Text{
                 .text = try b.arena.print("{d}", .{day}),
                 .size = theme.typography.label,
-                .color = if (selected) theme.roles.on_primary_action orelse theme.color(.on_primary) else theme.color(.on_surface),
+                .color = if (selected) theme.onPrimaryFill() else theme.color(.on_surface),
             }).widget();
             const marked = if (today) b.new(phantom.Column(.{
                 .main_size = .min,
@@ -303,14 +303,14 @@ pub const DatePicker = struct {
                         .width = 4,
                         .height = 4,
                         .child = b.new(phantom.ColoredBox{
-                            .color = if (selected) theme.roles.on_primary_action orelse theme.color(.on_primary) else theme.roles.primary_action orelse theme.color(.primary),
+                            .color = if (selected) theme.onPrimaryFill() else theme.primaryFill(),
                             .radius = 2,
                         }).widget(),
                     }).widget(),
                 }),
             })).widget() else text;
             const contents = b.new(phantom.DecoratedBox{
-                .color = if (selected) theme.roles.primary_action orelse theme.color(.primary) else null,
+                .color = if (selected) theme.primaryFill() else null,
                 .radius = theme.shape.m,
                 .child = b.new(phantom.Center(.{ .child = marked })).widget(),
             }).widget();

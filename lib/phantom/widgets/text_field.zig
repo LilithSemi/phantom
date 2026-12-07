@@ -1038,9 +1038,9 @@ pub const TextField = struct {
                 .menu = if (s.enabled and s.menu_position != null) s.buildMenu(b) else null,
             };
             const field = if (s.outlined) b.new(phantom.DecoratedBox{
-                .color = td.roles.surface orelse td.color(.surface_low),
+                .color = phantom.Theme.controlFill(b),
                 .radius = td.controls.radius,
-                .border_color = if (!s.enabled) td.roles.disabled orelse theme_mod.stateContent(td.color(.on_surface), .{ .disabled = true }) else if (validation.len > 0) td.roles.validation_error orelse td.color(.error_color) else if (s.focused) td.roles.focus orelse td.color(.primary) else td.roles.border orelse td.color(.outline_variant),
+                .border_color = if (!s.enabled) td.roles.disabled orelse theme_mod.stateContent(td.color(.on_surface), .{ .disabled = true }) else if (validation.len > 0) td.roles.validation_error orelse td.color(.error_color) else if (s.focused) td.roles.focus orelse td.color(.primary) else td.roles.border orelse td.color(.outline),
                 .border_width = if (s.enabled and s.focused) td.controls.focus_width else 1,
                 .child = b.new(phantom.Padding{ .insets = .symmetric(12, 8), .child = s.view.widget() }).widget(),
             }).widget() else s.view.widget();
@@ -1061,7 +1061,7 @@ pub const TextField = struct {
                 children[count] = b.new(phantom.Text{
                     .text = detail,
                     .size = td.typography.caption,
-                    .color = if (validation.len > 0) td.roles.validation_error orelse td.color(.on_error_container) else td.color(.on_surface_variant),
+                    .color = if (validation.len > 0) td.roles.validation_error orelse td.color(.error_color) else td.color(.on_surface_variant),
                     .wrap = true,
                 }).widget();
                 count += 1;
@@ -2945,7 +2945,7 @@ test "a long placeholder stays inside a narrow multi-line field" {
     try std.testing.expect(runs > 0);
 }
 
-test "an outlined TextField uses surface_low, outline_variant at rest and error_color with an error" {
+test "an outlined TextField uses surface_low, outline at rest and error_color with an error" {
     const gpa = std.testing.allocator;
     var field = TextField{ .id = "prompt", .outlined = true };
     var f = try Fixture.init(gpa, &field);
@@ -2955,7 +2955,7 @@ test "an outlined TextField uses surface_low, outline_variant at rest and error_
     const theme = theme_mod.defaultTheme(f.harness.owner);
     const items = f.harness.canvas.list.primitives.items;
     try std.testing.expectEqual(theme.color(.surface_low), items[0].rrect.color);
-    try std.testing.expectEqual(theme.color(.outline_variant), items[1].rrect.color);
+    try std.testing.expectEqual(theme.color(.outline), items[1].rrect.color);
     try std.testing.expectEqual(@as(f32, 1), items[1].rrect.stroke_width);
 
     var invalid_field = TextField{ .id = "bad", .outlined = true, .error_text = "Required" };
@@ -2971,5 +2971,5 @@ test "an outlined TextField uses surface_low, outline_variant at rest and error_
         },
         else => {},
     };
-    try std.testing.expectEqual(theme.color(.on_error_container), helper.?);
+    try std.testing.expectEqual(theme.color(.error_color), helper.?);
 }

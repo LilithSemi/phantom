@@ -197,10 +197,10 @@ pub const Slider = struct {
         ro.on_changed = self.on_changed;
         ro.user_ctx = self.ctx;
         const on_surface = theme.color(.on_surface);
-        ro.accent = theme.roles.primary_action orelse theme.color(.primary);
+        ro.accent = theme.primaryFill();
         ro.focus_color = theme.color(.focus);
         ro.focus_width = theme.controls.focus_width;
-        ro.track = theme.color(.surface_high);
+        ro.track = theme.color(.outline);
         ro.knob = ro.accent;
         ro.disabled = theme.roles.disabled orelse theme_mod.stateFill(on_surface, on_surface, .{ .disabled = true });
         ro.disabled_active = if (theme.roles.disabled) |d| geom.Color.mix(d, on_surface, 0.5) else theme_mod.stateContent(on_surface, .{ .disabled = true });
@@ -284,7 +284,7 @@ test "Slider shares bounds and steps across keyboard and accessibility input" {
     try std.testing.expectEqual(@as(f32, 4), changed.value);
 }
 
-test "Slider rail is surface_high and the active part is primary" {
+test "Slider rail is outline and the active part is primary" {
     const slider: Slider = .{ .value = 0.5 };
     var h = try phantom.testing.mount(std.testing.allocator, slider.widget());
     defer h.deinit();
@@ -292,7 +292,7 @@ test "Slider rail is surface_high and the active part is primary" {
     try h.pump();
     const theme = phantom.theme.defaultTheme(h.owner);
     const items = h.canvas.list.primitives.items;
-    try std.testing.expectEqual(theme.color(.surface_high), items[0].rrect.color);
+    try std.testing.expectEqual(theme.color(.outline), items[0].rrect.color);
     try std.testing.expectEqual(theme.color(.primary), items[1].rrect.color);
 }
 

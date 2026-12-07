@@ -10,6 +10,9 @@ const BuildContext = @import("../BuildContext.zig");
 const theme_mod = @import("../theme.zig");
 const SurfaceLevel = theme_mod.SurfaceLevel;
 
+/// The levels `inherited_data` points at. The widget lives in a build arena that is reset each frame.
+const levels = [_]SurfaceLevel{ .background, .container, .container_high };
+
 pub const Surface = struct {
     level: SurfaceLevel,
     child: Widget,
@@ -31,7 +34,7 @@ pub const Surface = struct {
             .type_name = @typeName(Surface),
             .render_object = null,
             .inherited_id = typeId(SurfaceLevel),
-            .inherited_data = &self.level,
+            .inherited_data = &levels[@backingInt(self.level)],
             .depth = depthOf(parent),
         };
         errdefer el.deinit(gpa);
@@ -41,7 +44,7 @@ pub const Surface = struct {
 
     fn update(ptr: *const anyopaque, el: *Element, bctx: *BuildContext) anyerror!void {
         const self: *const Surface = @ptrCast(@alignCast(ptr));
-        el.inherited_data = &self.level;
+        el.inherited_data = &levels[@backingInt(self.level)];
         el.child = try el.updateChild(el.child, self.child, bctx);
     }
 };
@@ -74,4 +77,21 @@ test "Surface nested twice gives the container then the container_high fill" {
     try std.testing.expectEqual(data.color(.surface), Theme.surfaceFill(&bctx));
     bctx.element = el.child;
     try std.testing.expectEqual(data.color(.surface_high), Theme.surfaceFill(&bctx));
+}
+
+test "Surface keeps its level outside the build arena" {
+    const gpa = std.testing.allocator;
+    var sink = FaultSink{};
+    var owner = BuildOwner{ .gpa = gpa, .sink = &sink };
+    defer owner.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var bctx = BuildContext{ .arena = arena.allocator(), .owner = &owner };
+    var box = ColoredBox{ .color = geom.Color.rgb(0, 0, 1), .radius = 0 };
+    var surface = Surface{ .level = .container_high, .child = box.widget() };
+    const el = try surface.widget().mount(&bctx, null);
+    defer el.deinit(gpa);
+    const level: *const SurfaceLevel = @ptrCast(@alignCast(el.inherited_data.?));
+    try std.testing.expect(level != &surface.level);
+    try std.testing.expectEqual(SurfaceLevel.container_high, level.*);
 }

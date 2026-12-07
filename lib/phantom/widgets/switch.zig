@@ -131,10 +131,10 @@ pub const Switch = struct {
         ro.on_changed = self.on_changed;
         ro.user_ctx = self.ctx;
         const on_surface = theme.color(.on_surface);
-        ro.active = theme.roles.primary_action orelse theme.color(.primary);
-        ro.inactive = theme.color(.surface_high);
-        ro.knob = theme.color(.outline);
-        ro.active_knob = theme.roles.on_primary_action orelse theme.color(.on_primary);
+        ro.active = theme.primaryFill();
+        ro.inactive = theme.color(.outline);
+        ro.knob = theme.color(.surface_low);
+        ro.active_knob = theme.onPrimaryFill();
         ro.disabled = theme.roles.disabled orelse theme_mod.stateFill(on_surface, on_surface, .{ .disabled = true });
         ro.disabled_knob = if (theme.roles.disabled) |d| geom.Color.mix(d, on_surface, 0.5) else theme_mod.stateContent(on_surface, .{ .disabled = true });
         ro.focus_color = theme.color(.focus);
@@ -235,7 +235,7 @@ test "Switch updates checked state immediately and snaps an active transition wh
     try std.testing.expect(!render.progress.isRunning());
 }
 
-test "Switch track and thumb follow the primary and surface roles" {
+test "Switch track and thumb follow the primary, outline and surface roles" {
     const gpa = std.testing.allocator;
     var off: Switch = .{ .value = false };
     var h = try phantom.testing.mount(gpa, off.widget());
@@ -244,8 +244,8 @@ test "Switch track and thumb follow the primary and surface roles" {
     try h.pump();
     const theme = phantom.theme.defaultTheme(h.owner);
     const items = h.canvas.list.primitives.items;
-    try std.testing.expectEqual(theme.color(.surface_high), items[0].rrect.color);
-    try std.testing.expectEqual(theme.color(.outline), items[items.len - 1].rrect.color);
+    try std.testing.expectEqual(theme.color(.outline), items[0].rrect.color);
+    try std.testing.expectEqual(theme.color(.surface_low), items[items.len - 1].rrect.color);
 
     var on: Switch = .{ .value = true };
     var h_on = try phantom.testing.mount(gpa, on.widget());

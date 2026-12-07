@@ -153,7 +153,6 @@ pub const Menu = struct {
                 const label = b.new(phantom.Text{
                     .text = entry.label,
                     .size = theme.typography.label,
-                    .color = if (selected == true) theme.color(.on_secondary_container) else theme.color(.on_surface),
                     .wrap = true,
                 }).widget();
                 out.* = b.new(phantom.Button{
@@ -214,4 +213,34 @@ test "Menu paints the selected item in the secondary container and others withou
     var clear = theme.color(.on_surface);
     clear.a = 0;
     try std.testing.expect(hasRRect(h.canvas.list, clear));
+}
+
+test "a disabled menu item label is faded" {
+    const Noop = struct {
+        fn select(_: *anyopaque, _: usize) void {}
+        fn dismiss(_: *anyopaque) void {}
+    };
+    var ctx: u8 = 0;
+    const menu = Menu{
+        .label = "Choices",
+        .items = &.{ .{ .label = "Off", .enabled = false }, .{ .label = "On" } },
+        .on_select = Noop.select,
+        .on_dismiss = Noop.dismiss,
+        .ctx = &ctx,
+    };
+    var h = try phantom.testing.mount(std.testing.allocator, menu.widget());
+    defer h.deinit();
+    try h.pump();
+    const theme = phantom.theme.defaultTheme(h.owner);
+    var off: ?phantom.Color = null;
+    var on: ?phantom.Color = null;
+    for (h.canvas.list.primitives.items) |p| switch (p) {
+        .text => |t| {
+            if (std.mem.eql(u8, t.text, "Off")) off = t.color;
+            if (std.mem.eql(u8, t.text, "On")) on = t.color;
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(phantom.theme.stateContent(theme.color(.on_surface), .{ .disabled = true }), off.?);
+    try std.testing.expectEqual(theme.color(.on_surface), on.?);
 }

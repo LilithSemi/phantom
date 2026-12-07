@@ -69,20 +69,27 @@ pub const Canvas = struct {
         rr.color = self.tint(r.color);
         rr.hover_color = if (self.inert) null else if (r.hover_color) |c| self.tint(c) else null;
         rr.active_color = if (self.inert) null else if (r.active_color) |c| self.tint(c) else null;
-        if (r.gradient) |g| {
-            std.debug.assert(g.stops.len == 2);
+        rr.gradient = null;
+        if (r.gradient) |g| if (g.stops.len >= 2) {
             var arena = self.stops.promote(self.gpa);
             defer self.stops = arena.state;
-            const stops = try arena.allocator().alloc(dl.GradientStop, g.stops.len);
-            for (stops, g.stops) |*to, from| to.* = .{ .offset = from.offset, .color = self.tint(from.color) };
-            rr.gradient = .{ .angle = g.angle, .stops = stops };
-        }
+            const stops = try arena.allocator().alloc(dl.GradientStop, 2);
+            const ends = [2]dl.GradientStop{ g.stops[0], g.stops[g.stops.len - 1] };
+            for (stops, ends) |*to, from| to.* = .{ .offset = from.offset, .color = self.tint(from.color) };
+            rr.gradient = .{ .angle = if (std.math.isFinite(g.angle)) g.angle else 0, .stops = stops };
+        };
         try self.list.append(self.gpa, .{ .rrect = rr });
+    }
+
+    /// The opacity in steps of one eighth. A shadow or blur turns into a style
+    /// rule on the web, so a fade must not make a new rule on every frame.
+    fn effectOpacity(self: *const Canvas) f32 {
+        return @round(self.opacity * 8) / 8;
     }
 
     pub fn drawShadow(self: *Canvas, s: dl.Shadow) !void {
         var shadow = s;
-        shadow.color = self.tint(s.color);
+        shadow.color.a *= self.effectOpacity();
         try self.list.append(self.gpa, .{ .shadow = shadow });
     }
 
@@ -90,8 +97,10 @@ pub const Canvas = struct {
     /// drawn. The opacity also scales the sigma, so a fade softens the blur.
     pub fn drawBackdropBlur(self: *Canvas, b: dl.BackdropBlur) !void {
         var blur = b;
-        blur.sigma = b.sigma * self.opacity;
-        blur.tint = self.tint(b.tint);
+        const opacity = self.effectOpacity();
+        blur.sigma = b.sigma * opacity;
+        blur.tint = b.tint;
+        blur.tint.a *= opacity;
         try self.list.append(self.gpa, .{ .backdrop_blur = blur });
     }
 
@@ -397,4 +406,53 @@ test "the high contrast elevation outline keeps 3.0 contrast against the backgro
     try c.drawElevation(.{ .x = 0, .y = 0, .width = 10, .height = 10 }, 0, .e1, &t, 1);
     const ring = c.list.primitives.items[0].rrect.color;
     try std.testing.expect(ring.contrastRatio(t.colors.bg) >= 3.0);
+}
+
+test "a fade makes at most nine distinct shadow and blur values" {
+    var c = Canvas.init(std.testing.allocator);
+    defer c.deinit();
+    var step: usize = 0;
+    while (step <= 100) : (step += 1) {
+        c.opacity = @as(f32, @floatFromInt(step)) / 100;
+        try c.drawShadow(.{ .rect = .{ .x = 0, .y = 0, .width = 8, .height = 8 }, .radius = 2, .offset = .{ .x = 0, .y = 1 }, .blur = 2, .spread = 0, .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.5 } });
+        try c.drawBackdropBlur(.{ .rect = .{ .x = 0, .y = 0, .width = 8, .height = 8 }, .radius = 2, .sigma = 12, .tint = .{ .r = 1, .g = 1, .b = 1, .a = 0.5 } });
+    }
+    var alphas: [101]f32 = undefined;
+    var sigmas: [101]f32 = undefined;
+    var shadow_count: usize = 0;
+    var blur_count: usize = 0;
+    for (c.list.primitives.items) |p| switch (p) {
+        .shadow => |s| {
+            alphas[shadow_count] = s.color.a;
+            shadow_count += 1;
+        },
+        .backdrop_blur => |b| {
+            sigmas[blur_count] = b.sigma;
+            blur_count += 1;
+        },
+        else => {},
+    };
+    for ([_][]f32{ alphas[0..shadow_count], sigmas[0..blur_count] }) |values| {
+        std.mem.sort(f32, values, {}, std.sort.asc(f32));
+        var distinct: usize = 1;
+        for (values[1..], 0..) |v, i| distinct += @intFromBool(v != values[i]);
+        try std.testing.expect(distinct <= 9);
+    }
+}
+
+test "a gradient with more than two stops keeps the first and last, one stop is dropped, a bad angle is zero" {
+    var c = Canvas.init(std.testing.allocator);
+    defer c.deinit();
+    const red: geom.Color = .{ .r = 1, .g = 0, .b = 0, .a = 1 };
+    const green: geom.Color = .{ .r = 0, .g = 1, .b = 0, .a = 1 };
+    const blue: geom.Color = .{ .r = 0, .g = 0, .b = 1, .a = 1 };
+    const rect: geom.PhysicalRect = .{ .x = 0, .y = 0, .width = 10, .height = 10 };
+    try c.drawRRect(.{ .rect = rect, .radius = 0, .color = red, .gradient = .{ .angle = std.math.nan(f32), .stops = &.{ .{ .offset = 0, .color = red }, .{ .offset = 0.5, .color = green }, .{ .offset = 1, .color = blue } } } });
+    try c.drawRRect(.{ .rect = rect, .radius = 0, .color = red, .gradient = .{ .stops = &.{.{ .offset = 0, .color = red }} } });
+    const first = c.list.primitives.items[0].rrect.gradient.?;
+    try std.testing.expectEqual(@as(usize, 2), first.stops.len);
+    try std.testing.expectEqual(red, first.stops[0].color);
+    try std.testing.expectEqual(blue, first.stops[1].color);
+    try std.testing.expectEqual(@as(f32, 0), first.angle);
+    try std.testing.expect(c.list.primitives.items[1].rrect.gradient == null);
 }

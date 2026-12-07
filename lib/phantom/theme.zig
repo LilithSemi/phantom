@@ -239,6 +239,18 @@ pub fn stateContent(on: Color, state: State) Color {
     return result;
 }
 
+/// `c` moved toward `toward` until it has `min` contrast against every color of `against`.
+fn reach(c: Color, against: []const Color, min: f32, toward: Color) Color {
+    var t: f32 = 0;
+    while (t < 1) : (t += 0.05) {
+        const mixed = Color.mix(c, toward, t);
+        for (against) |other| {
+            if (mixed.contrastRatio(other) < min) break;
+        } else return mixed;
+    }
+    return toward;
+}
+
 fn onColor(c: Color) Color {
     const black = Color.rgb(0, 0, 0);
     const white = Color.rgb(1, 1, 1);
@@ -336,10 +348,25 @@ pub const ThemeData = struct {
             .surface_low => self.colors.bg_dark,
             .surface_high => Color.mix(self.colors.bg_medium, self.colors.fg, 0.06),
             .on_surface => self.colors.fg,
-            .on_surface_variant => self.colors.fg_muted,
-            .outline => self.colors.fg_dim,
+            .on_surface_variant => reach(self.colors.fg_muted, &.{ self.colors.bg, self.color(.surface_low), self.color(.surface_high) }, 4.5, self.colors.fg),
+            .outline => reach(self.colors.fg_dim, &.{ self.colors.bg, self.color(.surface_low), self.color(.surface_high) }, 3.0, self.colors.fg),
             .outline_variant => Color.mix(self.colors.fg_dim, self.colors.bg, 0.5),
         };
+    }
+
+    /// The fill of a primary control. The older `primary_action` override wins.
+    pub fn primaryFill(self: *const ThemeData) Color {
+        return self.roles.primary_action orelse self.color(.primary);
+    }
+
+    /// The content color on `primaryFill`. When only the fill is overridden, the
+    /// content is the readable black or white for that fill.
+    pub fn onPrimaryFill(self: *const ThemeData) Color {
+        if (self.roles.on_primary_action) |c| return c;
+        if (self.roles.primary_action) |fill| {
+            if (self.roles.on_primary == null) return onColor(fill);
+        }
+        return self.color(.on_primary);
     }
 
     /// A fill for `base` mixed toward the background.
@@ -358,6 +385,16 @@ pub const ThemeData = struct {
     pub fn activeFill(self: *const ThemeData, base: Color, on: Color) Color {
         _ = self;
         return stateFill(base, on, .{ .pressed = true });
+    }
+
+    /// Fill for a field or a table row that sits on `level`: one step below it,
+    /// so the control stays visible. The background layer gives `surface_low`.
+    pub fn controlFill(self: *const ThemeData, level: SurfaceLevel) Color {
+        return switch (level) {
+            .background => self.roles.surface orelse self.color(.surface_low),
+            .container => self.surfaceFill(.background),
+            .container_high => self.surfaceFill(.container),
+        };
     }
 
     /// Fill for the surface layer the current element sits on.
@@ -477,6 +514,12 @@ pub const Theme = struct {
     /// built-in default (instance-owned via the BuildOwner).
     pub fn of(bctx: *BuildContext) *const ThemeData {
         return inheritedOf(bctx.element, ThemeData) orelse defaultTheme(bctx.owner);
+    }
+
+    /// The fill for a field or a table row on the nearest `Surface` level.
+    pub fn controlFill(bctx: *BuildContext) Color {
+        const level = inheritedOf(bctx.element, SurfaceLevel) orelse &SurfaceLevel.background;
+        return of(bctx).controlFill(level.*);
     }
 
     /// The fill for the nearest `Surface` level, or the background without one.
@@ -710,8 +753,8 @@ test "derived roles follow the accent and the palette" {
     try std.testing.expectEqual(t.colors.bg_dark, t.color(.surface_low));
     try std.testing.expectEqual(Color.mix(t.colors.bg_medium, t.colors.fg, 0.06), t.color(.surface_high));
     try std.testing.expectEqual(t.colors.fg, t.color(.on_surface));
-    try std.testing.expectEqual(t.colors.fg_muted, t.color(.on_surface_variant));
-    try std.testing.expectEqual(t.colors.fg_dim, t.color(.outline));
+    try std.testing.expectEqual(reach(t.colors.fg_muted, &.{ t.colors.bg, t.color(.surface_low), t.color(.surface_high) }, 4.5, t.colors.fg), t.color(.on_surface_variant));
+    try std.testing.expectEqual(reach(t.colors.fg_dim, &.{ t.colors.bg, t.color(.surface_low), t.color(.surface_high) }, 3.0, t.colors.fg), t.color(.outline));
     try std.testing.expectEqual(Color.mix(t.colors.fg_dim, t.colors.bg, 0.5), t.color(.outline_variant));
     try std.testing.expectEqual(Color.mix(t.accent, t.colors.bg, 0.78), t.color(.primary_container));
     const light = themeFor(&owner, .light);
@@ -830,13 +873,55 @@ test "withPalette keeps an elevation outline that was set by hand" {
     try std.testing.expect(t.withPalette(.light).elevation_outline);
 }
 
-test "error helper text keeps 4.5 contrast on the field fill in every palette" {
+test "borders, tracks and secondary text keep their contrast in every palette" {
     var sink = FaultSink{};
     var owner = BuildOwner{ .gpa = std.testing.allocator, .sink = &sink };
     defer owner.deinit();
     for (std.enums.values(Palette)) |palette| {
         const t = themeFor(&owner, palette);
-        const fill = t.color(.surface_low);
-        try std.testing.expect(t.color(.on_error_container).contrastRatio(fill) >= 4.5);
+        const bg = t.colors.bg;
+        const low = t.color(.surface_low);
+        const high = t.color(.surface_high);
+        try std.testing.expect(t.color(.outline).contrastRatio(bg) >= 3.0);
+        try std.testing.expect(t.color(.outline).contrastRatio(low) >= 3.0);
+        try std.testing.expect(t.color(.outline).contrastRatio(high) >= 3.0);
+        for ([_]Color{ bg, low, high }) |fill| {
+            try std.testing.expect(t.color(.on_surface_variant).contrastRatio(fill) >= 4.5);
+            try std.testing.expect(t.color(.on_surface).contrastRatio(fill) >= 4.5);
+        }
+        try std.testing.expect(t.color(.error_color).contrastRatio(low) >= 4.5);
     }
+}
+
+test "the older roles still default to usable colors" {
+    var sink = FaultSink{};
+    var owner = BuildOwner{ .gpa = std.testing.allocator, .sink = &sink };
+    defer owner.deinit();
+    const t = themeFor(&owner, .dark);
+    try std.testing.expectEqual(t.colors.bg_medium, t.color(.surface));
+    try std.testing.expectEqual(t.colors.fg_dim, t.color(.border));
+    try std.testing.expectEqual(t.colors.blue, t.color(.primary_action));
+    try std.testing.expectEqual(t.colors.bg_dark, t.color(.on_primary_action));
+    try std.testing.expectEqual(t.accent, t.color(.focus));
+    try std.testing.expectEqual(t.colors.red, t.color(.validation_error));
+    try std.testing.expectEqual(t.colors.fg_muted, t.color(.scrollbar_thumb));
+    try std.testing.expectEqual(t.colors.bg_dark, t.color(.scrollbar_track));
+    for (std.enums.values(Palette)) |palette| {
+        const p = themeFor(&owner, palette);
+        try std.testing.expect(p.color(.on_primary_action).contrastRatio(p.color(.primary_action)) >= 3.0);
+        try std.testing.expect(p.color(.disabled).a == 1);
+    }
+}
+
+test "controlFill sits one step below its surface and keeps the default without one" {
+    var sink = FaultSink{};
+    var owner = BuildOwner{ .gpa = std.testing.allocator, .sink = &sink };
+    defer owner.deinit();
+    const t = themeFor(&owner, .dark);
+    try std.testing.expectEqual(t.color(.surface_low), t.controlFill(.background));
+    try std.testing.expectEqual(t.colors.bg, t.controlFill(.container));
+    try std.testing.expectEqual(t.color(.surface), t.controlFill(.container_high));
+    var custom = t;
+    custom.roles.surface = hex("#123456");
+    try std.testing.expectEqual(hex("#123456"), custom.controlFill(.background));
 }

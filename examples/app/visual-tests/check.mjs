@@ -393,7 +393,7 @@ try {
 
   const nameFieldWidth = () => evaluate(() => [...document.querySelectorAll('div')].find(node => {
     const style = getComputedStyle(node);
-    return style.borderTopColor === 'rgb(55, 60, 82)' && style.borderTopWidth === '1px'
+    return style.borderTopColor === 'rgb(106, 114, 150)' && style.borderTopWidth === '1px'
       && Math.round(node.getBoundingClientRect().height) === 45;
   })?.getBoundingClientRect().width);
   await open('/input', 390, 780);

@@ -574,7 +574,6 @@ pub const DataTable = struct {
                 .ctx = s,
                 .child = list.widget(),
             });
-            const theme = phantom.Theme.of(b);
             var children: [4]phantom.Widget = undefined;
             var len: usize = 0;
             var buffer: [96]u8 = undefined;
@@ -607,7 +606,7 @@ pub const DataTable = struct {
             }).widget();
             const sticky_header = b.new(phantom.SizedBox{
                 .height = s.row_height,
-                .child = b.new(phantom.DecoratedBox{ .color = theme.color(.surface_low), .child = header_row }).widget(),
+                .child = b.new(phantom.DecoratedBox{ .color = phantom.Theme.controlFill(b), .child = header_row }).widget(),
             }).widget();
             children[len] = b.new(phantom.Expanded(.{ .child = b.new(phantom.Focus{
                 .enabled = false,
@@ -772,7 +771,7 @@ const Row = struct {
             const contents = b.new(phantom.Row(.{ .cross = .stretch, .children = cells }));
             const selected = table.rowSelected(s.record, s.index);
             const active = table.active_record == s.record;
-            const stripe = if (s.index % 2 == 0) theme.color(.surface_low) else theme.surfaceFill(.background);
+            const stripe = if (s.index % 2 == 0) phantom.Theme.controlFill(b) else phantom.Theme.surfaceFill(b);
             const chosen = selected or active;
             const base = if (active) phantom.Color.mix(theme.color(.secondary_container), theme.color(.primary), 0.25) else if (selected) theme.color(.secondary_container) else stripe;
             const on = if (chosen) theme.color(.on_secondary_container) else theme.color(.on_surface);
