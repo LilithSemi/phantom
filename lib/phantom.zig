@@ -212,6 +212,7 @@ pub const DomOps = backend.dom_calls.DomOps;
 
 pub const BuildContext = @import("phantom/BuildContext.zig");
 pub const BuildOwner = @import("phantom/BuildOwner.zig");
+pub const RenderDevice = BuildOwner.RenderDevice;
 
 pub const stateful = @import("phantom/stateful.zig");
 pub const setState = stateful.setState;

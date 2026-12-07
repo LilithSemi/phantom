@@ -724,6 +724,7 @@ pub const Session = struct {
         else
             null;
         errdefer if (self.surface) |*s| s.deinit();
+        if (self.surface) |*s| self.owner.render_device = .{ .device_ptr = &s.device, .context_ptr = &s.ctx };
         self.image_id = 1;
         self.base_id = null;
         self.overlays = .empty;

@@ -540,6 +540,7 @@ pub const Session = struct {
         // with the old numbers. Asking the surface for its target is what makes
         // the current size known, so that has to move up here too.
         const rt = try self.ctx.renderTarget(self.surface.id);
+        self.owner.render_device = .{ .device_ptr = &self.backend.device, .context_ptr = rt.context };
         const vp = phantom.PhysicalSize{
             .width = @floatFromInt(rt.width),
             .height = @floatFromInt(rt.height),

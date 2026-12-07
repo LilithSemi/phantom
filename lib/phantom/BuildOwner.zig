@@ -19,6 +19,23 @@ const mono = @import("text/mono.zig");
 const http_mod = @import("http.zig");
 const BuildOwner = @This();
 
+/// Pointers to the `prism.Device` and `prism.Context` of the backend that paints
+/// a tree. They are type-erased because the web and prerender builds have no
+/// Prism module. A native caller reads them back with `device` and `context`,
+/// passing its own `prism` import. Both stay valid while the backend lives.
+pub const RenderDevice = struct {
+    device_ptr: *const anyopaque,
+    context_ptr: *const anyopaque,
+
+    pub fn device(self: RenderDevice, comptime prism: type) prism.Device {
+        return @as(*const prism.Device, @ptrCast(@alignCast(self.device_ptr))).*;
+    }
+
+    pub fn context(self: RenderDevice, comptime prism: type) prism.Context {
+        return @as(*const prism.Context, @ptrCast(@alignCast(self.context_ptr))).*;
+    }
+};
+
 gpa: std.mem.Allocator,
 sink: *FaultSink,
 /// The resource hub's IO handle. Defaults to std.Io.failing (a portable comptime
@@ -69,6 +86,9 @@ dispatcher: ?*input_mod.Dispatcher = null,
 /// which is every backend except the terminal today.
 focus: ?*@import("focus.zig").FocusManager = null,
 popup: ?Popup = null,
+/// The device and context of the backend that paints this tree. Null on the
+/// web, the DOM, the cell terminal and in headless tests.
+render_device: ?RenderDevice = null,
 
 /// Native nested-compositor host, type-erased to keep the portable widget core
 /// free of Wayland and Prism types.
