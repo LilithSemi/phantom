@@ -472,6 +472,14 @@ pub const WebApp = struct {
         self.render();
     }
 
+    /// A host setting changed, for example the system color scheme. Every
+    /// stateful widget builds again, so one that reads `Platform.readSetting`
+    /// in its build sees the new value.
+    pub fn settingsChanged(self: *WebApp) void {
+        scheduleStateful(self.owner, self.root);
+        self.render();
+    }
+
     /// The browser moved back or forward. The address bar already holds the new
     /// path, so this only tells the tree. It does nothing when the tree has no
     /// router, which is every application that does not use one.
@@ -551,6 +559,12 @@ fn applyLocation(h: phantom.RouterHandle, path: []const u8) void {
     } else {
         h.replace(path);
     }
+}
+
+fn scheduleStateful(owner: *phantom.BuildOwner, el: *phantom.Element) void {
+    if (el.state_vtable != null) owner.scheduleBuildFor(el);
+    if (el.child) |c| scheduleStateful(owner, c);
+    for (el.children.items) |c| scheduleStateful(owner, c);
 }
 
 fn openUrlThunk(ctx: *anyopaque, url: []const u8, mode: phantom.OpenMode) bool {
@@ -2972,4 +2986,74 @@ test "the hydration frame is at the server dpr, and the real dpr then patches th
     try std.testing.expectEqual(@as(usize, 1), countOccurrences(rec.log.items, "createElement"));
     try std.testing.expectEqual(@as(usize, 1), countOccurrences(rec.log.items, ",2x)"));
     try std.testing.expect(!logHas(rec.log.items, "clearChildren(1)"));
+}
+
+var fake_scheme: []const u8 = "dark";
+
+fn fakeReadSetting(_: *anyopaque, key: []const u8, buf: []u8) phantom.SettingsError!?[]const u8 {
+    if (!std.mem.eql(u8, key, "color-scheme")) return null;
+    @memcpy(buf[0..fake_scheme.len], fake_scheme);
+    return buf[0..fake_scheme.len];
+}
+
+/// Shows the color scheme the host reports, or "none" when it reports none.
+const SchemeLabel = struct {
+    pub const State = struct {
+        base: phantom.StateBase = .{},
+        pub fn build(_: *State, b: *phantom.BuildContext) anyerror!phantom.Widget {
+            var buf: [16]u8 = undefined;
+            const found = b.owner.platform.readSetting("color-scheme", &buf) catch null;
+            const name = if (found) |s| b.arena.dupe(u8, s) catch "none" else "none";
+            return b.new(phantom.Text{ .text = name }).widget();
+        }
+    };
+    pub fn widget(self: *const SchemeLabel) phantom.Widget {
+        return phantom.StatefulWidget(SchemeLabel, self);
+    }
+};
+
+const scheme_label = SchemeLabel{};
+
+fn schemeLabelRoot(_: *phantom.BuildContext) phantom.Widget {
+    return scheme_label.widget();
+}
+
+test "the web platform answers a setting read through the host hook" {
+    const gpa = std.testing.allocator;
+    var rec = phantom.backend.dom_calls.Recorder{ .gpa = gpa };
+    defer rec.deinit();
+    var ops = rec.ops();
+    ops.read_setting = fakeReadSetting;
+    fake_scheme = "light";
+    const app = try init(gpa, ops, phantom.Root.plain(schemeLabelRoot), .{ .width = 200, .height = 100 }, 1.0, .path);
+    defer app.deinit();
+    try std.testing.expectEqual(@as(usize, 1), countOccurrences(rec.log.items, ",light)"));
+}
+
+test "settingsChanged rebuilds a widget that reads the color scheme" {
+    const gpa = std.testing.allocator;
+    var rec = phantom.backend.dom_calls.Recorder{ .gpa = gpa };
+    defer rec.deinit();
+    var ops = rec.ops();
+    ops.read_setting = fakeReadSetting;
+    fake_scheme = "light";
+    const app = try init(gpa, ops, phantom.Root.plain(schemeLabelRoot), .{ .width = 200, .height = 100 }, 1.0, .path);
+    defer app.deinit();
+
+    fake_scheme = "high-contrast";
+    app.settingsChanged();
+    try std.testing.expectEqual(@as(usize, 1), countOccurrences(rec.log.items, ",high-contrast)"));
+}
+
+test "a host with no setting hook keeps the tree as it was when settings change" {
+    const gpa = std.testing.allocator;
+    var rec = phantom.backend.dom_calls.Recorder{ .gpa = gpa };
+    defer rec.deinit();
+    const app = try init(gpa, rec.ops(), phantom.Root.plain(schemeLabelRoot), .{ .width = 200, .height = 100 }, 1.0, .path);
+    defer app.deinit();
+    try std.testing.expectEqual(@as(usize, 1), countOccurrences(rec.log.items, ",none)"));
+
+    app.settingsChanged();
+    try std.testing.expectEqual(@as(usize, 1), countOccurrences(rec.log.items, ",none)"));
+    try std.testing.expectEqual(@as(?phantom.FaultSink.Fault, null), app.sink.first);
 }

@@ -92,9 +92,14 @@ const closeSource = (id) => {
 // Persistent settings. The reverse-DNS app id is part of every key so two
 // Phantom applications served from the same origin do not share a namespace.
 const settingKey = (ap, al, kp, kl) => "phantom:" + str(ap, al) + ":" + str(kp, kl);
+// "color-scheme" is the system setting, not a stored one. It follows the
+// two media queries below, and high contrast wins over dark and light.
+const prefersDark = matchMedia("(prefers-color-scheme: dark)");
+const prefersContrast = matchMedia("(prefers-contrast: more)");
+const colorScheme = () => prefersContrast.matches ? "high-contrast" : prefersDark.matches ? "dark" : "light";
 const readSetting = (ap, al, kp, kl, out, cap) => {
   try {
-    const value = localStorage.getItem(settingKey(ap, al, kp, kl));
+    const value = str(kp, kl) === "color-scheme" ? colorScheme() : localStorage.getItem(settingKey(ap, al, kp, kl));
     if (value === null) return -1;
     if (value.length > cap) return -2;
     const bytes = new Uint8Array(mem(), out, value.length);
@@ -466,7 +471,7 @@ const w = {
   filePicked: wrap(ex.filePicked),
   notificationPermissionResult: wrap(ex.notificationPermissionResult),
   clipboardRead: wrap(ex.clipboardRead),
-  lifecycleChanged: wrap(ex.lifecycleChanged),
+  lifecycleChanged: wrap(ex.lifecycleChanged), settingsChanged: wrap(ex.settingsChanged),
 };
 
 // True while the tree is on the stack, which under JSPI includes the
@@ -691,6 +696,9 @@ document.body.addEventListener("input", (e) => {
 window.addEventListener("popstate", () => enter(() => w.locationChanged(app)));
 const onResize = () => enter(() => w.resize(app, window.innerWidth, window.innerHeight, window.devicePixelRatio, rootFont()));
 window.addEventListener("resize", onResize);
+const onSettings = () => enter(() => w.settingsChanged(app));
+prefersDark.addEventListener("change", onSettings);
+prefersContrast.addEventListener("change", onSettings);
 matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`).addEventListener("change", onResize);
 // t is the rAF timestamp: monotonic, same origin as performance.now.
 // Date.now is the wall clock and can step backwards. They are passed

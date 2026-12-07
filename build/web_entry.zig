@@ -666,6 +666,14 @@ export fn clipboardRead(app: usize, success: u32, ptr: u32, len: u32) void {
     a.clipboardRead(if (success != 0) rawSlice(ptr, len) else null);
 }
 
+// A host setting changed. Only the color scheme can, and the tree reads it back
+// through the same setting hook it already uses.
+export fn settingsChanged(app: usize) void {
+    if (app == 0) return;
+    const a: *phantom.web.WebApp = @ptrFromInt(app);
+    a.settingsChanged();
+}
+
 export fn lifecycleChanged(app: usize, foreground: u32) void {
     if (app == 0) return;
     const a: *phantom.web.WebApp = @ptrFromInt(app);
