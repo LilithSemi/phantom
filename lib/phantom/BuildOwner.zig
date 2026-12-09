@@ -23,6 +23,14 @@ const BuildOwner = @This();
 /// a tree. They are type-erased because the web and prerender builds have no
 /// Prism module. A native caller reads them back with `device` and `context`,
 /// passing its own `prism` import. Both stay valid while the backend lives.
+/// What a mounted `PointerLock` tells the window.
+pub const PointerLockEntry = struct {
+    locked: bool,
+    ctx: *anyopaque,
+    on_relative: ?*const fn (ctx: *anyopaque, motion: input_mod.RelativeMotion) void,
+    on_lost: ?*const fn (ctx: *anyopaque) void,
+};
+
 pub const RenderDevice = struct {
     device_ptr: *const anyopaque,
     context_ptr: *const anyopaque,
@@ -94,6 +102,9 @@ render_device: ?RenderDevice = null,
 window_titles: std.ArrayList(*const []const u8) = .empty,
 /// A fullscreen change that an app asked for and the window has not applied yet.
 fullscreen_request: ?bool = null,
+/// The mounted `PointerLock` widgets, outermost first. The last one with `locked`
+/// set owns the pointer.
+pointer_locks: std.ArrayList(*const PointerLockEntry) = .empty,
 
 /// Native nested-compositor host, type-erased to keep the portable widget core
 /// free of Wayland and Prism types.
@@ -187,6 +198,18 @@ pub fn deinit(self: *BuildOwner) void {
     self.media_dependents.deinit(self.gpa);
     self.clipboard_text.deinit(self.gpa);
     self.window_titles.deinit(self.gpa);
+    self.pointer_locks.deinit(self.gpa);
+}
+
+/// The mounted `PointerLock` that owns the pointer, or null when none asks for a
+/// lock.
+pub fn activePointerLock(self: *const BuildOwner) ?*const PointerLockEntry {
+    var i = self.pointer_locks.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (self.pointer_locks.items[i].locked) return self.pointer_locks.items[i];
+    }
+    return null;
 }
 
 /// The title that the innermost mounted `WindowTitle` sets, or null when none is

@@ -194,6 +194,15 @@ pub const Mods = packed struct {
 
 pub const KeyAction = enum { press, repeat, release };
 
+/// How far a locked pointer moved since the last event. `dx` and `dy` follow the
+/// pointer acceleration, and the unaccelerated pair is the raw device motion.
+pub const RelativeMotion = struct {
+    dx: f32,
+    dy: f32,
+    dx_unaccel: f32,
+    dy_unaccel: f32,
+};
+
 pub const KeyEvent = struct {
     keysym: Keysym,
     /// The text this key produces, or null when it produces none. A text field

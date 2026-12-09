@@ -276,6 +276,8 @@ pub const Session = struct {
     /// The last title that a `WindowTitle` set, owned here. Null while the
     /// window shows `Options.title`.
     owned_title: ?[]u8,
+    /// Whether the pointer lock and the hidden cursor are applied to the surface.
+    lock_applied: bool,
     platform_host: LinuxPlatformHost,
     el: *phantom.Element,
     canvas: phantom.Canvas,
@@ -356,6 +358,7 @@ pub const Session = struct {
         self.mobile = opts.mobile orelse opened.mobile;
         self.chrome = .{ .ctx = self, .command = chromeCommand, .title = opts.title };
         self.owned_title = null;
+        self.lock_applied = false;
 
         self.ctx = opened.ctx;
         self.surface = opened.surface;
@@ -614,6 +617,12 @@ pub const Session = struct {
             self.owner.fullscreen_request = null;
             self.ctx.setFullscreen(self.surface.id, on) catch {};
         }
+        const want_lock = self.owner.activePointerLock() != null;
+        if (want_lock != self.lock_applied) {
+            self.lock_applied = want_lock;
+            self.ctx.applyPointerConstraint(.{ .kind = if (want_lock) .lock else .none, .region = null });
+            self.ctx.setCursorVisible(self.surface.id, !want_lock);
+        }
     }
 
     /// Turn one compositor event into a dispatch into the tree.
@@ -690,7 +699,22 @@ pub const Session = struct {
                     const hosted = if (self.host) |*host| host.key(k.keycode, k.state == .pressed) else false;
                     if (!hosted) dispatchKey(&self.focus_mgr, k);
                 },
+                .pointer_relative => |r| {
+                    const lock = self.owner.activePointerLock() orelse return;
+                    const f = lock.on_relative orelse return;
+                    f(lock.ctx, .{
+                        .dx = @floatCast(r.dx),
+                        .dy = @floatCast(r.dy),
+                        .dx_unaccel = @floatCast(r.dx_unaccel),
+                        .dy_unaccel = @floatCast(r.dy_unaccel),
+                    });
+                },
                 else => {},
+            },
+            .pointer_constraint_active => |active| {
+                if (active or !self.lock_applied) return;
+                const lock = self.owner.activePointerLock() orelse return;
+                if (lock.on_lost) |f| f(lock.ctx);
             },
             else => {},
         }
@@ -941,4 +965,51 @@ test "runtime mobile shell detection works for a native Linux target" {
     defer env.deinit();
     try env.put("XDG_CURRENT_DESKTOP", "Phosh:GNOME");
     try std.testing.expect(detectMobile(std.testing.allocator, std.testing.io, &env));
+}
+
+const lock_seen = struct {
+    var motion: ?phantom.input.RelativeMotion = null;
+    var lost: u32 = 0;
+    var dummy: u8 = 0;
+    fn onRelative(_: *anyopaque, m: phantom.input.RelativeMotion) void {
+        motion = m;
+    }
+    fn onLost(_: *anyopaque) void {
+        lost += 1;
+    }
+};
+
+fn lockRoot(bctx: *phantom.BuildContext) phantom.Widget {
+    return bctx.new(phantom.PointerLock{
+        .child = (phantom.ColoredBox{ .color = phantom.Color.rgb(0, 0, 0) }).widget(),
+        .locked = true,
+        .on_relative = lock_seen.onRelative,
+        .on_lost = lock_seen.onLost,
+        .ctx = &lock_seen.dummy,
+    }).widget();
+}
+
+test "a locked PointerLock gets relative motion and hears the lock drop" {
+    const gpa = std.testing.allocator;
+    lock_seen.motion = null;
+    lock_seen.lost = 0;
+    var f: Fixture = undefined;
+    f.open(gpa, phantom.Root.plain(lockRoot)) catch |e| switch (e) {
+        error.SkipZigTest => return error.SkipZigTest,
+        else => return e,
+    };
+    defer f.close();
+
+    f.h.setRenderAvailable(true);
+    _ = try f.session.step();
+    try std.testing.expect(f.session.lock_applied);
+
+    f.session.dispatchEvent(.{ .input = .{ .pointer_relative = .{ .dx = 3, .dy = -2, .dx_unaccel = 4, .dy_unaccel = -1 } } });
+    try std.testing.expectEqual(@as(f32, 3), lock_seen.motion.?.dx);
+    try std.testing.expectEqual(@as(f32, -1), lock_seen.motion.?.dy_unaccel);
+
+    f.session.dispatchEvent(.{ .pointer_constraint_active = true });
+    try std.testing.expectEqual(@as(u32, 0), lock_seen.lost);
+    f.session.dispatchEvent(.{ .pointer_constraint_active = false });
+    try std.testing.expectEqual(@as(u32, 1), lock_seen.lost);
 }
