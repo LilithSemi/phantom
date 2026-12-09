@@ -263,6 +263,35 @@ test "the shortcut listeners are consulted last, after the tab traversal rule" {
     try std.testing.expect(!Listener.fired);
 }
 
+test "a key release reaches every listener release callback and no on_key" {
+    const gpa = std.testing.allocator;
+    const Listener = struct {
+        var released: u32 = 0;
+        var pressed: u32 = 0;
+        fn onKey(_: *anyopaque, _: input.KeyEvent) bool {
+            pressed += 1;
+            return true;
+        }
+        fn onRelease(_: *anyopaque, ev: input.KeyEvent) void {
+            if (ev.action == .release) released += 1;
+        }
+    };
+    Listener.released = 0;
+    Listener.pressed = 0;
+    var dummy: u8 = 0;
+    var a = FocusHandlers{ .ctx = &dummy, .on_key = Listener.onKey, .on_key_release = Listener.onRelease };
+    var b = FocusHandlers{ .ctx = &dummy, .on_key_release = Listener.onRelease };
+    var m = FocusManager{};
+    defer m.deinit(gpa);
+    try m.listeners.append(gpa, &a);
+    try m.listeners.append(gpa, &b);
+
+    const w = input.Keysym.fromCodepoint('w');
+    try std.testing.expect(!m.dispatch(.{ .keysym = w, .action = .release }));
+    try std.testing.expectEqual(@as(u32, 2), Listener.released);
+    try std.testing.expectEqual(@as(u32, 0), Listener.pressed);
+}
+
 test "forget drops a listener so a later key does not reach freed memory" {
     const gpa = std.testing.allocator;
     var dummy: u8 = 0;
@@ -687,6 +716,9 @@ pub const FocusHandlers = struct {
     /// through the rest of `dispatch`, which ends at the focusable ancestors and the
     /// shortcut listeners.
     on_key: ?*const fn (ctx: *anyopaque, ev: input.KeyEvent) bool = null,
+    /// Called for every key release, on listeners only. A release never moves the
+    /// focus and is never used, so there is no return value.
+    on_key_release: ?*const fn (ctx: *anyopaque, ev: input.KeyEvent) void = null,
     on_text_input: ?*const fn (ctx: *anyopaque, ev: input.TextInputEvent) bool = null,
     on_focus_change: ?*const fn (ctx: *anyopaque, focused: bool) void = null,
     /// Reveal a rectangle in this scrolling node's unscrolled content space.
@@ -1249,8 +1281,13 @@ pub const FocusManager = struct {
     /// Returns true when the key was used.
     pub fn dispatch(self: *FocusManager, ev: input.KeyEvent) bool {
         // A repeat moves focus, because holding Tab should keep moving. A release
-        // must not, or every Tab would move twice.
-        if (ev.action == .release) return false;
+        // must not, or every Tab would move twice. Only the listeners see it.
+        if (ev.action == .release) {
+            for (self.listeners.items) |l| {
+                if (l.on_key_release) |f| f(l.ctx, ev);
+            }
+            return false;
+        }
         if (ev.keysym == .escape) {
             if (self.tooltip) |tooltip| if (tooltip.dismiss()) return true;
         }

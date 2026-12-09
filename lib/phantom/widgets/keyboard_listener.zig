@@ -26,6 +26,7 @@ const RenderKeyboardListener = struct {
     handlers: FocusHandlers,
     // User callback + ctx captured from the widget config.
     on_key: ?*const fn (*anyopaque, input.KeyEvent) bool,
+    on_key_release: ?*const fn (*anyopaque, input.KeyEvent) void,
     user_ctx: *anyopaque,
 
     fn layoutFn(base: *RenderObject, c: layout.BoxConstraints) geom.PhysicalSize {
@@ -51,6 +52,10 @@ const RenderKeyboardListener = struct {
         if (self.on_key) |f| return f(self.user_ctx, ev);
         return false;
     }
+    fn releaseThunk(ctx: *anyopaque, ev: input.KeyEvent) void {
+        const self: *RenderKeyboardListener = @ptrCast(@alignCast(ctx));
+        if (self.on_key_release) |f| f(self.user_ctx, ev);
+    }
 };
 
 pub const KeyboardListener = struct {
@@ -58,6 +63,9 @@ pub const KeyboardListener = struct {
     /// Return true when the key was used. Called only for a key nothing higher in
     /// the dispatch order already used.
     on_key: ?*const fn (ctx: *anyopaque, ev: input.KeyEvent) bool = null,
+    /// Called for every key release, whichever node holds the focus. Pair it with
+    /// `on_key` to track held keys.
+    on_key_release: ?*const fn (ctx: *anyopaque, ev: input.KeyEvent) void = null,
     ctx: *anyopaque = undefined,
 
     const vtable = Widget.VTable{ .mount = mount, .update = update };
@@ -67,10 +75,12 @@ pub const KeyboardListener = struct {
 
     fn install(ro: *RenderKeyboardListener, self: *const KeyboardListener) void {
         ro.on_key = self.on_key;
+        ro.on_key_release = self.on_key_release;
         ro.user_ctx = self.ctx;
         ro.handlers = .{
             .ctx = ro,
             .on_key = if (self.on_key != null) RenderKeyboardListener.keyThunk else null,
+            .on_key_release = if (self.on_key_release != null) RenderKeyboardListener.releaseThunk else null,
             .node = &ro.base,
         };
         ro.base.key_listener = &ro.handlers;
@@ -90,6 +100,7 @@ pub const KeyboardListener = struct {
             .gpa = gpa,
             .handlers = .{ .ctx = undefined },
             .on_key = null,
+            .on_key_release = null,
             .user_ctx = undefined,
         };
         install(ro, self);
