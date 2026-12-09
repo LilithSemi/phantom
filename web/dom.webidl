@@ -30,6 +30,7 @@ interface Document {
   Text createTextNode(DOMString data);
   readonly attribute Element head;
   readonly attribute Element body;
+  attribute DOMString title;
   Node appendChild(Node node);
 };
 

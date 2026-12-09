@@ -114,6 +114,8 @@ pub const DomOps = struct {
     /// when the browser refuses the URL.
     open_event_source: ?*const fn (ctx: *anyopaque, id: u32, url: []const u8, types: []const u8) bool = null,
     close_event_source: ?*const fn (ctx: *anyopaque, id: u32) void = null,
+    /// Sets the title of the page.
+    set_title: ?*const fn (ctx: *anyopaque, title: []const u8) void = null,
     read_setting: ?*const fn (ctx: *anyopaque, key: []const u8, buf: []u8) platform.SettingsError!?[]const u8 = null,
     write_setting: ?*const fn (ctx: *anyopaque, key: []const u8, value: []const u8) platform.SettingsError!void = null,
     remove_setting: ?*const fn (ctx: *anyopaque, key: []const u8) platform.SettingsError!void = null,

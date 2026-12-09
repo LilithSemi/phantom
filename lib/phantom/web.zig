@@ -35,6 +35,8 @@ pub const WebApp = struct {
     root: *phantom.Element,
     view: *phantom.View,
     ops: phantom.backend.dom_calls.DomOps,
+    /// The last title that a `WindowTitle` set on the page, owned here.
+    shown_title: ?[]u8 = null,
     dispatcher: phantom.input.Dispatcher = .{},
     /// Holds the keyboard. Page-lifetime, next to the pointer dispatcher and for
     /// the same reason: `Element.deinit` reaches back into it to forget the
@@ -231,6 +233,7 @@ pub const WebApp = struct {
     pub fn frame(self: *WebApp, canvas: *phantom.Canvas) bool {
         var bctx = phantom.BuildContext{ .arena = self.arena.allocator(), .owner = self.owner };
         self.owner.flushDirty(&bctx);
+        self.applyTitle();
         // A rebuild can add or remove focusable nodes, so the traversal order is
         // rebuilt from the tree rather than kept incrementally. The terminal and
         // window backends do this at the same point in their frame.
@@ -253,6 +256,18 @@ pub const WebApp = struct {
             break :blk &.{};
         };
         return true;
+    }
+
+    /// Show the title of the innermost mounted `WindowTitle` as the page title.
+    /// A tree with none leaves the title the page already has.
+    fn applyTitle(self: *WebApp) void {
+        const set = self.ops.set_title orelse return;
+        const wanted = self.owner.windowTitle() orelse return;
+        if (self.shown_title) |shown| if (std.mem.eql(u8, shown, wanted)) return;
+        const copy = self.gpa.dupe(u8, wanted) catch return;
+        set(self.ops.ctx, copy);
+        if (self.shown_title) |old| self.gpa.free(old);
+        self.shown_title = copy;
     }
 
     /// Lay out and paint the tree into `canvas`. Returns false when the tree
@@ -519,6 +534,7 @@ pub const WebApp = struct {
         self.focus.deinit(gpa);
         self.net.deinit();
         self.page.deinit(gpa);
+        if (self.shown_title) |t| gpa.free(t);
         self.owner.deinit();
         gpa.destroy(self.owner);
         gpa.destroy(self.sink);

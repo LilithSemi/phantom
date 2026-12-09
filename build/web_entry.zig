@@ -80,6 +80,11 @@ fn createElementNS(ctx: *anyopaque, ns: []const u8, tag: []const u8) u32 {
     const doc = dom.Document{ .handle = c.doc };
     return doc.createElementNS(ns, tag).handle;
 }
+fn setTitle(ctx: *anyopaque, title: []const u8) void {
+    const c: *DomCtx = @ptrCast(@alignCast(ctx));
+    const doc = dom.Document{ .handle = c.doc };
+    doc.set_title(title);
+}
 fn createTextNode(ctx: *anyopaque, data: []const u8) u32 {
     const c: *DomCtx = @ptrCast(@alignCast(ctx));
     const doc = dom.Document{ .handle = c.doc };
@@ -553,6 +558,7 @@ export fn init(doc_handle: u32, body_handle: u32, window_handle: u32, root_font:
         .http_send = httpSend,
         .open_event_source = openEventSource,
         .close_event_source = closeEventSource,
+        .set_title = setTitle,
         .read_setting = readSetting,
         .write_setting = writeSetting,
         .remove_setting = removeSetting,
