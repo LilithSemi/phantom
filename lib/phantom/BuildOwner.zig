@@ -89,6 +89,11 @@ popup: ?Popup = null,
 /// The device and context of the backend that paints this tree. Null on the
 /// web, the DOM, the cell terminal and in headless tests.
 render_device: ?RenderDevice = null,
+/// The texts of the mounted `WindowTitle` widgets, outermost first. The window
+/// shows the last one.
+window_titles: std.ArrayList(*const []const u8) = .empty,
+/// A fullscreen change that an app asked for and the window has not applied yet.
+fullscreen_request: ?bool = null,
 
 /// Native nested-compositor host, type-erased to keep the portable widget core
 /// free of Wayland and Prism types.
@@ -181,6 +186,15 @@ pub fn deinit(self: *BuildOwner) void {
     self.dirty.deinit(self.gpa);
     self.media_dependents.deinit(self.gpa);
     self.clipboard_text.deinit(self.gpa);
+    self.window_titles.deinit(self.gpa);
+}
+
+/// The title that the innermost mounted `WindowTitle` sets, or null when none is
+/// mounted.
+pub fn windowTitle(self: *const BuildOwner) ?[]const u8 {
+    const items = self.window_titles.items;
+    if (items.len == 0) return null;
+    return items[items.len - 1].*;
 }
 
 /// Return the active view, or null if no view has been opened on this owner.

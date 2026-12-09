@@ -65,6 +65,8 @@ pub fn addApp(b: *std.Build, phantom_dep: *std.Build.Dependency, opts: appmeta.A
         \\    const args = try init.minimal.args.toSlice(init.arena.allocator());
         \\    try phantom.App.runConfigured(init, phantom.Root.plain(app.root), .{
         \\        .app_id = app_options.id,
+        \\        .title = app_options.title,
+        \\        .fullscreen = app_options.fullscreen,
         \\        .compositor = app_options.compositor,
         \\        .client_argv = if (args.len > 1) args[1..] else &.{},
         \\    });
@@ -79,6 +81,8 @@ pub fn addApp(b: *std.Build, phantom_dep: *std.Build.Dependency, opts: appmeta.A
     exe.root_module.addImport("app_root", app_mod);
     const native_options = b.addOptions();
     native_options.addOption([]const u8, "id", opts.id);
+    native_options.addOption([]const u8, "title", opts.title orelse opts.name.default);
+    native_options.addOption(bool, "fullscreen", opts.fullscreen);
     native_options.addOption(bool, "compositor", opts.compositor);
     exe.root_module.addImport("app_options", native_options.createModule());
 

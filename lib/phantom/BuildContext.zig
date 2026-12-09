@@ -40,6 +40,12 @@ pub fn renderDevice(self: *const BuildContext) ?BuildOwner.RenderDevice {
     return self.owner.render_device;
 }
 
+/// Ask the window to enter or leave fullscreen. The window applies it after the
+/// next build. A backend with no window ignores it.
+pub fn setFullscreen(self: *BuildContext, on: bool) void {
+    self.owner.fullscreen_request = on;
+}
+
 /// Copy a slice into the scratch arena and return a stable slice. On OOM:
 /// record a fault and return an empty slice (the tree is discarded on fault).
 pub fn newSlice(self: *BuildContext, comptime T: type, items: []const T) []T {

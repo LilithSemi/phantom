@@ -224,6 +224,10 @@ pub const AppOptions = struct {
     /// Host Wayland clients inside the native window. Other targets ignore
     /// this flag, so one app description can still build for web and Android.
     compositor: bool = false,
+    /// The window title before the tree sets one. Defaults to `name`.
+    title: ?[]const u8 = null,
+    /// Open the native window fullscreen. Other targets ignore this flag.
+    fullscreen: bool = false,
     root: std.Build.LazyPath,
     /// More modules for the app root. Build them for `target`, or for
     /// wasm32-freestanding on the web. Each module that has no `phantom` import

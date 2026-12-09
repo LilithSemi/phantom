@@ -171,6 +171,8 @@ pub const Options = struct {
     title: []const u8 = "phantom",
     width: u32 = 800,
     height: u32 = 600,
+    /// Open the window fullscreen. `BuildContext.setFullscreen` changes it later.
+    fullscreen: bool = false,
 
     /// Which lattice backend to open the window on. Null lets lattice probe the
     /// environment, which is what an ordinary application wants.
@@ -271,6 +273,9 @@ pub const Session = struct {
     arena: std.heap.ArenaAllocator,
     sink: phantom.FaultSink,
     owner: phantom.BuildOwner,
+    /// The last title that a `WindowTitle` set, owned here. Null while the
+    /// window shows `Options.title`.
+    owned_title: ?[]u8,
     platform_host: LinuxPlatformHost,
     el: *phantom.Element,
     canvas: phantom.Canvas,
@@ -350,6 +355,7 @@ pub const Session = struct {
         self.opts = opts;
         self.mobile = opts.mobile orelse opened.mobile;
         self.chrome = .{ .ctx = self, .command = chromeCommand, .title = opts.title };
+        self.owned_title = null;
 
         self.ctx = opened.ctx;
         self.surface = opened.surface;
@@ -357,6 +363,7 @@ pub const Session = struct {
             self.ctx.destroySurface(self.surface.id);
             self.ctx.deinit();
         }
+        if (opts.fullscreen) self.ctx.setFullscreen(self.surface.id, true) catch {};
 
         // `open` already found a device, so this cannot fail through that path.
         // It is still asked rather than assumed, because the answer is the one
@@ -471,6 +478,7 @@ pub const Session = struct {
         self.el.deinit(self.gpa);
         self.focus_mgr.deinit(self.gpa);
         self.owner.deinit();
+        if (self.owned_title) |t| self.gpa.free(t);
         if (linux_open_url_builds) self.platform_host.deinit();
         self.arena.deinit();
         self.ctx.destroySurface(self.surface.id);
@@ -566,6 +574,7 @@ pub const Session = struct {
         });
 
         self.owner.flushDirty(&bctx);
+        self.applyWindowState();
         // A rebuild can add or remove focusable nodes, so the traversal order is
         // rebuilt from the tree rather than kept incrementally.
         try self.focus_mgr.collect(self.gpa, self.el);
@@ -586,6 +595,25 @@ pub const Session = struct {
         // Transient configs produced during this build pass are dead now that
         // mount/update copied everything they keep into the gpa tree.
         _ = self.arena.reset(.retain_capacity);
+    }
+
+    /// Apply what the tree asked of the window: the title of the innermost
+    /// `WindowTitle` and a fullscreen change from `BuildContext.setFullscreen`.
+    fn applyWindowState(self: *Session) void {
+        const wanted = self.owner.windowTitle() orelse self.opts.title;
+        if (!std.mem.eql(u8, wanted, self.chrome.title)) {
+            if (self.gpa.dupe(u8, wanted)) |copy| {
+                self.ctx.setTitle(self.surface.id, copy) catch {};
+                if (self.owned_title) |old| self.gpa.free(old);
+                self.owned_title = copy;
+                self.chrome.title = copy;
+                self.chrome.changed();
+            } else |_| {}
+        }
+        if (self.owner.fullscreen_request) |on| {
+            self.owner.fullscreen_request = null;
+            self.ctx.setFullscreen(self.surface.id, on) catch {};
+        }
     }
 
     /// Turn one compositor event into a dispatch into the tree.

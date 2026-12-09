@@ -94,6 +94,9 @@ test "an unknown override value is ignored and the preference runs" {
 pub const App = struct {
     pub const RunOptions = struct {
         app_id: []const u8 = "phantom",
+        /// The window title until a `WindowTitle` in the tree sets another.
+        title: []const u8 = "phantom",
+        fullscreen: bool = false,
         compositor: bool = false,
         /// One hosted process. The first item is the executable and the rest
         /// are its arguments, matching the process argv convention.
@@ -129,6 +132,8 @@ pub const App = struct {
         // second time for something already in hand.
         const opts = phantom.window.Options{
             .app_id = run_opts.app_id,
+            .title = run_opts.title,
+            .fullscreen = run_opts.fullscreen,
             .compositor = run_opts.compositor,
             .client_argv = run_opts.client_argv,
         };
