@@ -9,8 +9,8 @@
             .hash = "webidl_zig-0.1.0-FrIyV4ARBwDm9n_tOpop47X8vgsc-rZlldhnsVKfgy2A",
         },
         .lattice = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/lattice#264e6256942ece676cab5888236bfbeda6e36348",
-            .hash = "lattice-0.1.0-TdtxHHiNCwChJvUz2g6TDZhRbGLQo_ej2vr4DqS4PUIW",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/lattice#3267e8553b14580699946c9f7648b5ef92919ab8",
+            .hash = "lattice-0.1.0-TdtxHFyHCwCsrQigNSj22xHiMnWCKm3tOKpn5WYxTaVw",
         },
         .dbus = .{
             .url = "git+https://git.lilithsemi.com/LilithSemi/dbus.zig#ac21c343ceee75c0a5ea1793096751ca851abfa1",
