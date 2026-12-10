@@ -25,7 +25,13 @@ pub const MainAxisAlignment = enum {
     /// Every gap is the same width, the two outer ones included.
     space_evenly,
 };
-pub const CrossAxisAlignment = enum { start, center, end };
+pub const CrossAxisAlignment = enum {
+    start,
+    center,
+    end,
+    /// Fill a bounded cross axis. On an unbounded axis, children keep their natural sizes.
+    stretch,
+};
 
 /// How much of the main axis a `Flex` claims for itself. `.max` fills the
 /// bound it was given, the long-standing behaviour. `.min` reports only the
@@ -67,15 +73,15 @@ fn offsetFor(axis: Axis, main_pos: f32, cross_pos: f32) geom.PhysicalOffset {
     };
 }
 
-/// Constraints for a flexible child that was given `share` of the main axis.
-fn shareConstraints(axis: Axis, share: f32, fit: FlexFit, cross_max: f32, scale: f32) layout.BoxConstraints {
+/// Map the main- and cross-axis bounds to box constraints.
+fn childConstraints(axis: Axis, main_max: f32, fit: FlexFit, cross_min: f32, cross_max: f32, scale: f32) layout.BoxConstraints {
     const main_min: f32 = switch (fit) {
         .loose => 0,
-        .tight => share,
+        .tight => main_max,
     };
     return switch (axis) {
-        .vertical => .{ .min_width = 0, .max_width = cross_max, .min_height = main_min, .max_height = share, .scale = scale },
-        .horizontal => .{ .min_width = main_min, .max_width = share, .min_height = 0, .max_height = cross_max, .scale = scale },
+        .vertical => .{ .min_width = cross_min, .max_width = cross_max, .min_height = main_min, .max_height = main_max, .scale = scale },
+        .horizontal => .{ .min_width = main_min, .max_width = main_max, .min_height = cross_min, .max_height = cross_max, .scale = scale },
     };
 }
 
@@ -169,6 +175,7 @@ pub const RenderFlex = struct {
     /// Fixed logical space between adjacent children. Main-axis alignment is
     /// applied to whatever remains after this space is reserved.
     gap: f32 = 0,
+    run_gap: ?f32 = null,
     /// Where an allocation failure during layout is reported. A dropped child is
     /// invisible on screen, so it must never fail silently. Null only for a
     /// stack-owned RenderFlex that no widget mounted.
@@ -193,6 +200,7 @@ pub const RenderFlex = struct {
 
     pub fn layoutFn(base: *RenderObject, c: layout.BoxConstraints) geom.PhysicalSize {
         const self: *RenderFlex = @fieldParentPtr("base", base);
+        if (self.run_gap) |gap| return self.layoutWrapped(c, gap);
         const size = c.biggest();
         // When the main axis is unbounded, pass the full unbounded constraint to
         // children so each can report its natural size, then sum for the return value.
@@ -209,22 +217,8 @@ pub const RenderFlex = struct {
         };
         const cross_ext_for_children = if (cross_unbounded) std.math.inf(f32) else crossExtent(self.direction, size);
         const main_ext_for_children = if (main_unbounded) std.math.inf(f32) else mainExtent(self.direction, size);
-        const child_c: layout.BoxConstraints = switch (self.direction) {
-            .vertical => .{
-                .min_width = 0,
-                .max_width = cross_ext_for_children,
-                .min_height = 0,
-                .max_height = main_ext_for_children,
-                .scale = c.scale,
-            },
-            .horizontal => .{
-                .min_width = 0,
-                .max_width = main_ext_for_children,
-                .min_height = 0,
-                .max_height = cross_ext_for_children,
-                .scale = c.scale,
-            },
-        };
+        const cross_min = if (self.cross == .stretch and !cross_unbounded) cross_ext_for_children else 0;
+        const child_c = childConstraints(self.direction, main_ext_for_children, .loose, cross_min, cross_ext_for_children, c.scale);
         self.offsets.clearRetainingCapacity();
         self.offsets.ensureTotalCapacity(self.gpa, self.children.items.len) catch {
             self.reportOom("out of memory reserving Flex child offsets");
@@ -266,7 +260,7 @@ pub const RenderFlex = struct {
                 const fl = asFlexible(ch) orelse continue;
                 if (fl.flex == 0) continue;
                 const share = spare * @as(f32, @floatFromInt(fl.flex)) / denominator;
-                const cs = ch.layout(shareConstraints(self.direction, share, fl.fit, cross_ext_for_children, c.scale));
+                const cs = ch.layout(childConstraints(self.direction, share, fl.fit, cross_min, cross_ext_for_children, c.scale));
                 total_main += mainExtent(self.direction, cs);
                 if (crossExtent(self.direction, cs) > total_cross) total_cross = crossExtent(self.direction, cs);
             }
@@ -286,7 +280,7 @@ pub const RenderFlex = struct {
             const cm = mainExtent(self.direction, ch.size);
             const cc = crossExtent(self.direction, ch.size);
             const cross_pos: f32 = switch (self.cross) {
-                .start => 0,
+                .start, .stretch => 0,
                 .center => (cross_ext - cc) / 2.0,
                 .end => cross_ext - cc,
             };
@@ -298,6 +292,55 @@ pub const RenderFlex = struct {
             main_pos += cm + physical_gap + spacing.between;
         }
         return final;
+    }
+
+    fn layoutWrapped(self: *RenderFlex, c: layout.BoxConstraints, logical_run_gap: f32) geom.PhysicalSize {
+        const count = self.children.items.len;
+        self.offsets.resize(self.gpa, count) catch {
+            self.offsets.clearRetainingCapacity();
+            self.reportOom("out of memory reserving Wrap child offsets");
+            return c.constrain(geom.PhysicalSize.zero);
+        };
+        const main_max = mainExtent(self.direction, .{ .width = c.max_width, .height = c.max_height });
+        const cross_max = crossExtent(self.direction, .{ .width = c.max_width, .height = c.max_height });
+        const child_c = childConstraints(self.direction, main_max, .loose, 0, cross_max, c.scale);
+        const gap = @max(0, self.gap) * c.scale;
+        const run_gap = @max(0, logical_run_gap) * c.scale;
+        var widest: f32 = 0;
+        var run_start: usize = 0;
+        var run_main: f32 = 0;
+        var run_cross: f32 = 0;
+        var cross_pos: f32 = 0;
+        for (self.children.items, 0..) |child, i| {
+            const size = child.layout(child_c);
+            const main = mainExtent(self.direction, size);
+            if (i > run_start and run_main + gap + main > main_max) {
+                self.positionRun(run_start, i, cross_pos, run_cross, gap);
+                widest = @max(widest, run_main);
+                cross_pos += run_cross + run_gap;
+                run_start = i;
+                run_main = 0;
+                run_cross = 0;
+            }
+            run_main += main + (if (i == run_start) @as(f32, 0) else gap);
+            run_cross = @max(run_cross, crossExtent(self.direction, size));
+        }
+        self.positionRun(run_start, count, cross_pos, run_cross, gap);
+        return c.constrain(sizeFor(self.direction, @max(widest, run_main), cross_pos + run_cross));
+    }
+
+    fn positionRun(self: *RenderFlex, start: usize, end: usize, cross_pos: f32, run_cross: f32, gap: f32) void {
+        var main_pos: f32 = 0;
+        for (self.children.items[start..end], self.offsets.items[start..end]) |child, *offset| {
+            const slack = run_cross - crossExtent(self.direction, child.size);
+            const alignment: f32 = switch (self.cross) {
+                .start, .stretch => 0,
+                .center => slack / 2,
+                .end => slack,
+            };
+            offset.* = offsetFor(self.direction, main_pos, cross_pos + alignment);
+            main_pos += mainExtent(self.direction, child.size) + gap;
+        }
     }
 
     pub fn paintFn(base: *RenderObject, cv: *Canvas, offset: geom.PhysicalOffset) anyerror!void {
@@ -330,6 +373,8 @@ pub const Flex = struct {
     main_size: MainAxisSize = .max,
     /// Logical space inserted between adjacent children.
     gap: f32 = 0,
+    /// A value enables Wrap layout and sets the logical gap between runs.
+    run_gap: ?f32 = null,
     children: []const Widget,
 
     const vtable = Widget.VTable{ .mount = mount, .update = update };
@@ -362,6 +407,7 @@ pub const Flex = struct {
             .cross = self.cross,
             .main_size = self.main_size,
             .gap = self.gap,
+            .run_gap = self.run_gap,
             .sink = bctx.owner.sink,
         };
         const el = gpa.create(Element) catch |e| {
@@ -390,6 +436,7 @@ pub const Flex = struct {
         rf.cross = self.cross;
         rf.main_size = self.main_size;
         rf.gap = self.gap;
+        rf.run_gap = self.run_gap;
         try el.updateChildren(self.children, bctx);
         syncChildren(rf, el, bctx.owner.gpa);
     }
@@ -482,6 +529,19 @@ pub fn Row(opts: struct {
     return .{ .direction = .horizontal, .main = opts.main, .cross = opts.cross, .main_size = opts.main_size, .gap = opts.gap, .children = opts.children };
 }
 
+/// Packs children into runs along a bounded axis. An unbounded axis uses a
+/// single run. Flexible children keep their natural sizes and stretch aligns
+/// to the start of the run.
+pub fn Wrap(opts: struct {
+    direction: Axis = .horizontal,
+    cross: CrossAxisAlignment = .start,
+    gap: f32 = 0,
+    run_gap: f32 = 0,
+    children: []const Widget,
+}) Flex {
+    return .{ .direction = opts.direction, .cross = opts.cross, .gap = opts.gap, .run_gap = opts.run_gap, .children = opts.children };
+}
+
 // Test-only render object: reports a fixed physical size (ignores constraints)
 // and records the scale it was laid out with.
 const FixedBox = struct {
@@ -552,6 +612,54 @@ fn makeFlex(gpa: std.mem.Allocator, direction: Axis, main: MainAxisAlignment) Re
         .main = main,
         .cross = .start,
     };
+}
+
+test "Wrap packs children into runs and reflows on resize" {
+    const gpa = std.testing.allocator;
+    var first = NaturalBox.make(40, 30);
+    var second = NaturalBox.make(45, 10);
+    var third = NaturalBox.make(30, 20);
+    var wrap = makeFlex(gpa, .horizontal, .start);
+    wrap.run_gap = 6;
+    wrap.gap = 5;
+    wrap.cross = .center;
+    defer {
+        wrap.children.deinit(gpa);
+        wrap.offsets.deinit(gpa);
+    }
+    try wrap.children.appendSlice(gpa, &.{ &first.base, &second.base, &third.base });
+
+    const narrow = wrap.base.layout(layout.BoxConstraints.loose(.{ .width = 90, .height = std.math.inf(f32) }));
+    try std.testing.expectEqual(geom.PhysicalSize{ .width = 90, .height = 56 }, narrow);
+    try std.testing.expectEqual(geom.PhysicalOffset{ .x = 45, .y = 10 }, wrap.offsets.items[1]);
+    try std.testing.expectEqual(geom.PhysicalOffset{ .x = 0, .y = 36 }, wrap.offsets.items[2]);
+
+    const wide = wrap.base.layout(layout.BoxConstraints.loose(.{ .width = std.math.inf(f32), .height = std.math.inf(f32) }));
+    try std.testing.expectEqual(geom.PhysicalSize{ .width = 125, .height = 30 }, wide);
+    try std.testing.expectEqual(geom.PhysicalOffset{ .x = 95, .y = 5 }, wrap.offsets.items[2]);
+}
+
+test "stretch fills a bounded cross axis and keeps natural widths when unbounded" {
+    const gpa = std.testing.allocator;
+    var first = NaturalBox.make(20, 30);
+    var second = NaturalBox.make(40, 50);
+    var flex = makeFlex(gpa, .vertical, .start);
+    flex.cross = .stretch;
+    defer {
+        flex.children.deinit(gpa);
+        flex.offsets.deinit(gpa);
+    }
+    try flex.children.appendSlice(gpa, &.{ &first.base, &second.base });
+
+    const bounded = flex.base.layout(layout.BoxConstraints.loose(.{ .width = 120, .height = std.math.inf(f32) }));
+    try std.testing.expectEqual(@as(f32, 120), bounded.width);
+    try std.testing.expectEqual(@as(f32, 120), first.base.size.width);
+    try std.testing.expectEqual(@as(f32, 120), second.base.size.width);
+    try std.testing.expectEqual(@as(f32, 80), bounded.height);
+
+    const unbounded = flex.base.layout(layout.BoxConstraints.loose(.{ .width = std.math.inf(f32), .height = std.math.inf(f32) }));
+    try std.testing.expectEqual(@as(f32, 40), unbounded.width);
+    try std.testing.expectEqual(@as(f32, 20), first.base.size.width);
 }
 
 test "RenderFlex vertical start stacks children; center leads by half slack; scale flows" {

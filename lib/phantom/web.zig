@@ -35,6 +35,8 @@ pub const WebApp = struct {
     root: *phantom.Element,
     view: *phantom.View,
     ops: phantom.backend.dom_calls.DomOps,
+    /// The last title that a `WindowTitle` set on the page, owned here.
+    shown_title: ?[]u8 = null,
     dispatcher: phantom.input.Dispatcher = .{},
     /// Holds the keyboard. Page-lifetime, next to the pointer dispatcher and for
     /// the same reason: `Element.deinit` reaches back into it to forget the
@@ -231,6 +233,7 @@ pub const WebApp = struct {
     pub fn frame(self: *WebApp, canvas: *phantom.Canvas) bool {
         var bctx = phantom.BuildContext{ .arena = self.arena.allocator(), .owner = self.owner };
         self.owner.flushDirty(&bctx);
+        self.applyTitle();
         // A rebuild can add or remove focusable nodes, so the traversal order is
         // rebuilt from the tree rather than kept incrementally. The terminal and
         // window backends do this at the same point in their frame.
@@ -241,7 +244,30 @@ pub const WebApp = struct {
             // is worse than a page whose Tab order is short.
             self.sink.report(.oom, "the web focus order was not rebuilt");
         };
-        return self.paint(canvas);
+        canvas.accessibility_enabled = true;
+        defer canvas.accessibility_enabled = false;
+        if (!self.paint(canvas)) return false;
+        canvas.list.announcement = self.owner.announcement;
+        canvas.list.semantics = phantom.semantics.collect(self.arena.allocator(), self.root, &self.focus) catch blk: {
+            self.sink.report(.oom, "the web accessibility tree was not rebuilt");
+            for (canvas.list.primitives.items) |*primitive| {
+                if (primitive.* == .text) primitive.text.accessibility_hidden = false;
+            }
+            break :blk &.{};
+        };
+        return true;
+    }
+
+    /// Show the title of the innermost mounted `WindowTitle` as the page title.
+    /// A tree with none leaves the title the page already has.
+    fn applyTitle(self: *WebApp) void {
+        const set = self.ops.set_title orelse return;
+        const wanted = self.owner.windowTitle() orelse return;
+        if (self.shown_title) |shown| if (std.mem.eql(u8, shown, wanted)) return;
+        const copy = self.gpa.dupe(u8, wanted) catch return;
+        set(self.ops.ctx, copy);
+        if (self.shown_title) |old| self.gpa.free(old);
+        self.shown_title = copy;
     }
 
     /// Lay out and paint the tree into `canvas`. Returns false when the tree
@@ -252,7 +278,7 @@ pub const WebApp = struct {
         _ = ro.layout(phantom.BoxConstraints.tightScaled(physical, self.view.metrics.text_scale));
         // A dropped frame leaves the previous DOM on screen, which is
         // indistinguishable from "nothing changed" unless it is recorded.
-        ro.paint(canvas, phantom.PhysicalOffset.zero) catch |err| {
+        self.focus.paintWithPopup(ro, canvas, self.owner.popup) catch |err| {
             self.sink.report(.render_failed, @errorName(err));
         };
         return true;
@@ -333,6 +359,48 @@ pub const WebApp = struct {
         self.render();
     }
 
+    pub fn dispatchHover(self: *WebApp, point: ?phantom.PhysicalOffset) void {
+        if (point) |position| {
+            self.dispatcher.move(self.root, position);
+        } else {
+            if (self.focus.tooltip) |tooltip| tooltip.pointerMoved(null);
+            self.dispatcher.clearHover(.zero);
+        }
+    }
+
+    pub fn dispatchDrag(self: *WebApp, x: f32, y: f32, phase: enum { down, move, up, cancel }) bool {
+        const point: phantom.PhysicalOffset = .{ .x = x, .y = y };
+        switch (phase) {
+            .down => {
+                const handler = phantom.input.hitTest(self.root, point) orelse return false;
+                if (!handler.captures_drag) return false;
+                self.dispatcher.down(self.root, point);
+            },
+            .move, .up, .cancel => {
+                const handler = self.dispatcher.pressed orelse return false;
+                if (!handler.captures_drag) return false;
+                switch (phase) {
+                    .move => self.dispatcher.move(self.root, point),
+                    .up => self.dispatcher.up(self.root, point),
+                    .cancel => self.dispatcher.cancel(),
+                    .down => unreachable,
+                }
+            },
+        }
+        self.render();
+        return true;
+    }
+
+    pub fn hasContextMenu(self: *WebApp, x: f32, y: f32) bool {
+        if (self.owner.popup != null) return true;
+        const target = phantom.input.hitTest(self.root, .{ .x = x, .y = y }) orelse return false;
+        return target.on_context_menu != null;
+    }
+
+    pub fn dispatchContextMenu(self: *WebApp, x: f32, y: f32) void {
+        if (phantom.input.Dispatcher.contextMenu(self.root, .{ .x = x, .y = y })) self.render();
+    }
+
     /// Move the keyboard focus to whatever takes it under `p`.
     ///
     /// A browser gives a page one focus of its own and no more, so nothing else
@@ -359,6 +427,12 @@ pub const WebApp = struct {
         // used key usually marks something dirty, and the page's animation frame
         // would draw it a frame later; drawing here as well is what keeps a host
         // that runs no frame loop showing what the user typed.
+        if (used) self.render();
+        return used;
+    }
+
+    pub fn dispatchAccessibility(self: *WebApp, id: phantom.semantics.Id, action: phantom.semantics.Action) bool {
+        const used = phantom.semantics.perform(self.root, &self.focus, id, action);
         if (used) self.render();
         return used;
     }
@@ -413,6 +487,14 @@ pub const WebApp = struct {
         self.render();
     }
 
+    /// A host setting changed, for example the system color scheme. Every
+    /// stateful widget builds again, so one that reads `Platform.readSetting`
+    /// in its build sees the new value.
+    pub fn settingsChanged(self: *WebApp) void {
+        scheduleStateful(self.owner, self.root);
+        self.render();
+    }
+
     /// The browser moved back or forward. The address bar already holds the new
     /// path, so this only tells the tree. It does nothing when the tree has no
     /// router, which is every application that does not use one.
@@ -452,6 +534,7 @@ pub const WebApp = struct {
         self.focus.deinit(gpa);
         self.net.deinit();
         self.page.deinit(gpa);
+        if (self.shown_title) |t| gpa.free(t);
         self.owner.deinit();
         gpa.destroy(self.owner);
         gpa.destroy(self.sink);
@@ -492,6 +575,12 @@ fn applyLocation(h: phantom.RouterHandle, path: []const u8) void {
     } else {
         h.replace(path);
     }
+}
+
+fn scheduleStateful(owner: *phantom.BuildOwner, el: *phantom.Element) void {
+    if (el.state_vtable != null) owner.scheduleBuildFor(el);
+    if (el.child) |c| scheduleStateful(owner, c);
+    for (el.children.items) |c| scheduleStateful(owner, c);
 }
 
 fn openUrlThunk(ctx: *anyopaque, url: []const u8, mode: phantom.OpenMode) bool {
@@ -1184,6 +1273,7 @@ pub fn mount(
         .show_notification = if (ops.show_notification != null) showNotificationThunk else null,
         .read_clipboard = if (ops.read_clipboard != null) readClipboardThunk else null,
         .write_clipboard = if (ops.write_clipboard != null) writeClipboardThunk else null,
+        .clipboard_paste_event = true,
         .lifecycle_state = lifecycleStateThunk,
         .set_lifecycle_sink = setLifecycleSinkThunk,
         .strategy = strategy,
@@ -1591,18 +1681,28 @@ test "a render that fails drops the scroll targets and keeps the navigation rese
         if (!failing.has_induced_failure) break;
     }
     try std.testing.expect(fail_index < 256);
-    const fail_at = dom_fail orelse return error.TestNoDomFailure;
+    if (dom_fail == null) return error.TestNoDomFailure;
 
     // The next good render takes the reset that the failed render kept.
-    rec.setScrollOffset(div, .{ .x = 0, .y = 300 });
-    app.owner.route_changed = true;
-    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_at });
-    const next = 1 - app.page.live;
-    app.page.arenas[next].promote(gpa).deinit();
-    app.page.arenas[next] = .init;
-    app.gpa = failing.allocator();
-    app.render();
-    app.gpa = gpa;
+    // The failing index is searched again, as the allocation count depends on the state.
+    var failed_again = false;
+    fail_index = 0;
+    while (fail_index < 256) : (fail_index += 1) {
+        rec.setScrollOffset(div, .{ .x = 0, .y = 300 });
+        app.owner.route_changed = true;
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        const next = 1 - app.page.live;
+        app.page.arenas[next].promote(gpa).deinit();
+        app.page.arenas[next] = .init;
+        app.gpa = failing.allocator();
+        app.render();
+        app.gpa = gpa;
+        if (app.owner.route_changed) {
+            failed_again = true;
+            break;
+        }
+    }
+    try std.testing.expect(failed_again);
     try std.testing.expect(app.owner.route_changed);
     try std.testing.expect(app.owner.repaint);
     app.scrollChanged(0, 0, 300);
@@ -2900,6 +3000,76 @@ test "the hydration frame is at the server dpr, and the real dpr then patches th
     try std.testing.expectEqual(@as(?phantom.FaultSink.Fault, null), app.sink.first);
     try std.testing.expect(app.page.last != null);
     try std.testing.expectEqual(@as(usize, 1), countOccurrences(rec.log.items, "createElement"));
-    try std.testing.expect(logHas(rec.log.items, "setTextContent(104,2x)"));
+    try std.testing.expectEqual(@as(usize, 1), countOccurrences(rec.log.items, ",2x)"));
     try std.testing.expect(!logHas(rec.log.items, "clearChildren(1)"));
+}
+
+var fake_scheme: []const u8 = "dark";
+
+fn fakeReadSetting(_: *anyopaque, key: []const u8, buf: []u8) phantom.SettingsError!?[]const u8 {
+    if (!std.mem.eql(u8, key, "color-scheme")) return null;
+    @memcpy(buf[0..fake_scheme.len], fake_scheme);
+    return buf[0..fake_scheme.len];
+}
+
+/// Shows the color scheme the host reports, or "none" when it reports none.
+const SchemeLabel = struct {
+    pub const State = struct {
+        base: phantom.StateBase = .{},
+        pub fn build(_: *State, b: *phantom.BuildContext) anyerror!phantom.Widget {
+            var buf: [16]u8 = undefined;
+            const found = b.owner.platform.readSetting("color-scheme", &buf) catch null;
+            const name = if (found) |s| b.arena.dupe(u8, s) catch "none" else "none";
+            return b.new(phantom.Text{ .text = name }).widget();
+        }
+    };
+    pub fn widget(self: *const SchemeLabel) phantom.Widget {
+        return phantom.StatefulWidget(SchemeLabel, self);
+    }
+};
+
+const scheme_label = SchemeLabel{};
+
+fn schemeLabelRoot(_: *phantom.BuildContext) phantom.Widget {
+    return scheme_label.widget();
+}
+
+test "the web platform answers a setting read through the host hook" {
+    const gpa = std.testing.allocator;
+    var rec = phantom.backend.dom_calls.Recorder{ .gpa = gpa };
+    defer rec.deinit();
+    var ops = rec.ops();
+    ops.read_setting = fakeReadSetting;
+    fake_scheme = "light";
+    const app = try init(gpa, ops, phantom.Root.plain(schemeLabelRoot), .{ .width = 200, .height = 100 }, 1.0, .path);
+    defer app.deinit();
+    try std.testing.expectEqual(@as(usize, 1), countOccurrences(rec.log.items, ",light)"));
+}
+
+test "settingsChanged rebuilds a widget that reads the color scheme" {
+    const gpa = std.testing.allocator;
+    var rec = phantom.backend.dom_calls.Recorder{ .gpa = gpa };
+    defer rec.deinit();
+    var ops = rec.ops();
+    ops.read_setting = fakeReadSetting;
+    fake_scheme = "light";
+    const app = try init(gpa, ops, phantom.Root.plain(schemeLabelRoot), .{ .width = 200, .height = 100 }, 1.0, .path);
+    defer app.deinit();
+
+    fake_scheme = "high-contrast";
+    app.settingsChanged();
+    try std.testing.expectEqual(@as(usize, 1), countOccurrences(rec.log.items, ",high-contrast)"));
+}
+
+test "a host with no setting hook keeps the tree as it was when settings change" {
+    const gpa = std.testing.allocator;
+    var rec = phantom.backend.dom_calls.Recorder{ .gpa = gpa };
+    defer rec.deinit();
+    const app = try init(gpa, rec.ops(), phantom.Root.plain(schemeLabelRoot), .{ .width = 200, .height = 100 }, 1.0, .path);
+    defer app.deinit();
+    try std.testing.expectEqual(@as(usize, 1), countOccurrences(rec.log.items, ",none)"));
+
+    app.settingsChanged();
+    try std.testing.expectEqual(@as(usize, 1), countOccurrences(rec.log.items, ",none)"));
+    try std.testing.expectEqual(@as(?phantom.FaultSink.Fault, null), app.sink.first);
 }

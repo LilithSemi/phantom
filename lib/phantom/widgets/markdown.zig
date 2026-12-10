@@ -134,7 +134,7 @@ const Builder = struct {
             },
             .rule => {
                 try self.flush();
-                const bar = self.b.new(phantom.ColoredBox{ .color = self.td.colors.fg_muted });
+                const bar = self.b.new(phantom.ColoredBox{ .color = self.td.color(.outline_variant) });
                 try self.push(self.b.new(phantom.SizedBox{ .height = 1, .child = bar.widget() }).widget());
             },
             .fence => {

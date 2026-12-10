@@ -12,6 +12,7 @@ const pointer = @import("../pointer.zig");
 const icon_builtin = @import("../icon/builtin.zig");
 const svg_path = @import("../icon/svg_path.zig");
 const FaultSink = @import("../FaultSink.zig");
+const semantics = @import("../semantics.zig");
 
 /// How many clip and scroll regions can nest. A region past this is not opened
 /// and a fault is reported. A real page nests a few at most, so this catches a
@@ -36,6 +37,7 @@ pub const Scroll = struct {
     /// Called only in the frame that built this value. After that it is only
     /// compared.
     handlers: ?*pointer.PointerHandlers,
+    inert: bool = false,
 };
 
 pub const Node = struct {
@@ -94,6 +96,32 @@ const class_len = 3 + 16;
 fn stateDecl(buf: *[state_decl_len]u8, prop: []const u8, c: geometry.Color) []const u8 {
     var abuf: [8]u8 = undefined;
     return std.fmt.bufPrint(buf, "{s}:rgba({d},{d},{d},{s})", .{ prop, dom.ch(c.r), dom.ch(c.g), dom.ch(c.b), dom.alpha(&abuf, c.a) }) catch unreachable;
+}
+
+/// A gradient stop offset printed as a CSS percent with `{f}`, with at most two
+/// decimals and no trailing zeros.
+const Percent = struct {
+    offset: f32,
+
+    pub fn format(self: Percent, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const max = 1.0e6;
+        const v: f64 = if (std.math.isNan(self.offset)) 0 else std.math.clamp(self.offset, -max, max);
+        const units: i64 = @intFromFloat(@round(v * 10000.0));
+        if (units < 0) try w.writeByte('-');
+        const abs = @abs(units);
+        try w.print("{d}", .{abs / 100});
+        const frac = abs % 100;
+        if (frac != 0) {
+            var buf: [2]u8 = undefined;
+            const digits = std.fmt.bufPrint(&buf, "{d:0>2}", .{frac}) catch unreachable;
+            try w.print(".{s}", .{std.mem.trimEnd(u8, digits, "0")});
+        }
+        try w.writeByte('%');
+    }
+};
+
+fn percent(offset: f32) Percent {
+    return .{ .offset = offset };
 }
 
 /// One open element while `build` walks the list. A scroll region keeps its
@@ -170,18 +198,39 @@ const Builder = struct {
     fn rrect(self: *Builder, r: display_list.RRect) !void {
         const o = self.offset();
         var abuf: [8]u8 = undefined;
-        const style = if (r.stroke_width > 0)
-            try self.arena.print("position:absolute;left:{f};top:{f};width:{f};height:{f};border-radius:{f};box-sizing:border-box;border:{f} solid rgba({d},{d},{d},{s});background:transparent", .{ dom.rem(r.rect.x - o.x), dom.rem(r.rect.y - o.y), dom.rem(r.rect.width), dom.rem(r.rect.height), dom.rem(r.radius), dom.rem(r.stroke_width), dom.ch(r.color.r), dom.ch(r.color.g), dom.ch(r.color.b), dom.alpha(&abuf, r.color.a) })
+        const stroked = r.stroke_width > 0;
+        const gradient = if (stroked) null else r.gradient;
+        // The class rule holds the corners and the gradient. An element style
+        // would win over the rule, so the style leaves these out.
+        const radius = if (r.corners != null) "" else try self.arena.print(";border-radius:{f}", .{dom.rem(r.radius)});
+        const paint = if (stroked)
+            try self.arena.print(";box-sizing:border-box;border:{f} solid rgba({d},{d},{d},{s});background:transparent", .{ dom.rem(r.stroke_width), dom.ch(r.color.r), dom.ch(r.color.g), dom.ch(r.color.b), dom.alpha(&abuf, r.color.a) })
+        else if (gradient != null)
+            ""
         else
-            try self.arena.print("position:absolute;left:{f};top:{f};width:{f};height:{f};border-radius:{f};background:rgba({d},{d},{d},{s})", .{ dom.rem(r.rect.x - o.x), dom.rem(r.rect.y - o.y), dom.rem(r.rect.width), dom.rem(r.rect.height), dom.rem(r.radius), dom.ch(r.color.r), dom.ch(r.color.g), dom.ch(r.color.b), dom.alpha(&abuf, r.color.a) });
+            try self.arena.print(";background:rgba({d},{d},{d},{s})", .{ dom.ch(r.color.r), dom.ch(r.color.g), dom.ch(r.color.b), dom.alpha(&abuf, r.color.a) });
+        const style = try self.arena.print("position:absolute;left:{f};top:{f};width:{f};height:{f}{s}{s}", .{ dom.rem(r.rect.x - o.x), dom.rem(r.rect.y - o.y), dom.rem(r.rect.width), dom.rem(r.rect.height), radius, paint });
 
-        if (r.hover_color == null and r.active_color == null) {
+        var shape: std.ArrayList(u8) = .empty;
+        if (r.corners) |k| try shape.print(self.arena, "border-radius:{f} {f} {f} {f}", .{ dom.rem(k.tl), dom.rem(k.tr), dom.rem(k.br), dom.rem(k.bl) });
+        if (gradient) |g| {
+            std.debug.assert(g.stops.len == 2);
+            if (shape.items.len > 0) try shape.append(self.arena, ';');
+            try shape.print(self.arena, "background-image:linear-gradient({d}deg", .{g.angle});
+            for (g.stops) |stop| {
+                try shape.print(self.arena, ",rgba({d},{d},{d},{s}) {f}", .{ dom.ch(stop.color.r), dom.ch(stop.color.g), dom.ch(stop.color.b), dom.alpha(&abuf, stop.color.a), percent(stop.offset) });
+            }
+            try shape.append(self.arena, ')');
+        }
+
+        const interactive = r.hover_color != null or r.active_color != null;
+        if (!interactive and shape.items.len == 0) {
             return self.add(.{ .kind = .element, .tag = "div", .style = style });
         }
 
         // The class name is a hash of the rule text, so the same colours give
         // the same class on every frame.
-        const prop = if (r.stroke_width > 0) "border-color" else "background";
+        const prop = if (stroked) "border-color" else "background";
         var hover_buf: [state_decl_len]u8 = undefined;
         var active_buf: [state_decl_len]u8 = undefined;
         const hover = if (r.hover_color) |h| stateDecl(&hover_buf, prop, h) else "";
@@ -190,6 +239,10 @@ const Builder = struct {
         hasher.update(hover);
         hasher.update("|");
         hasher.update(active);
+        if (shape.items.len > 0) {
+            hasher.update("|");
+            hasher.update(shape.items);
+        }
         const hash = hasher.final();
         const cls = try self.arena.print("pb-{x}", .{hash});
         std.debug.assert(cls.len <= class_len);
@@ -201,15 +254,57 @@ const Builder = struct {
         for (self.rules.items) |rule| {
             if (rule.hash == hash) return;
         }
+        var css: std.ArrayList(u8) = .empty;
+        if (shape.items.len > 0) try css.print(self.arena, ".{s}{{{s}}}", .{ cls, shape.items });
         // The page sets the base colour on the element, and an element style
         // wins over a rule that is not important. So a colour the tree draws
         // for a key press does not show while the pointer is over the element.
-        var css: std.ArrayList(u8) = .empty;
         if (hover.len > 0) try css.print(self.arena, ".{s}:hover{{{s} !important}}", .{ cls, hover });
         if (active.len > 0) try css.print(self.arena, ".{s}:active{{{s} !important}}", .{ cls, active });
         // A pointer cursor tells the visitor that the rectangle responds to a tap.
-        try css.print(self.arena, ".{s}{{cursor:pointer}}", .{cls});
+        if (interactive) try css.print(self.arena, ".{s}{{cursor:pointer}}", .{cls});
         try self.rules.append(self.arena, .{ .hash = hash, .css = css.items });
+    }
+
+    /// A div of the rect size with the box shadow in its class rule. A box
+    /// shadow shows only outside the border box, so the div needs no fill. The
+    /// div lets pointer events through to what is under it.
+    fn shadow(self: *Builder, s: display_list.Shadow) !void {
+        const o = self.offset();
+        var abuf: [8]u8 = undefined;
+        const style = try self.arena.print("position:absolute;left:{f};top:{f};width:{f};height:{f};border-radius:{f}", .{ dom.rem(s.rect.x - o.x), dom.rem(s.rect.y - o.y), dom.rem(s.rect.width), dom.rem(s.rect.height), dom.rem(s.radius) });
+        const decl = try self.arena.print("box-shadow:{f} {f} {f} {f} rgba({d},{d},{d},{s});pointer-events:none", .{ dom.rem(s.offset.x), dom.rem(s.offset.y), dom.rem(s.blur), dom.rem(s.spread), dom.ch(s.color.r), dom.ch(s.color.g), dom.ch(s.color.b), dom.alpha(&abuf, s.color.a) });
+        try self.ruleDiv(style, decl);
+    }
+
+    /// A div of the rect size that blurs what is behind it and fills with the
+    /// tint. The div lets pointer events through to what is under it.
+    fn backdropBlur(self: *Builder, b: display_list.BackdropBlur) !void {
+        const o = self.offset();
+        var abuf: [8]u8 = undefined;
+        // Corners go in the class rule, as an rrect puts them.
+        const radius = if (b.corners != null) "" else try self.arena.print(";border-radius:{f}", .{dom.rem(b.radius)});
+        const style = try self.arena.print("position:absolute;left:{f};top:{f};width:{f};height:{f}{s}", .{ dom.rem(b.rect.x - o.x), dom.rem(b.rect.y - o.y), dom.rem(b.rect.width), dom.rem(b.rect.height), radius });
+        const corners = if (b.corners) |k| try self.arena.print("border-radius:{f} {f} {f} {f};", .{ dom.rem(k.tl), dom.rem(k.tr), dom.rem(k.br), dom.rem(k.bl) }) else "";
+        const sigma = dom.rem(b.sigma);
+        const decl = try self.arena.print("{s}backdrop-filter:blur({f});-webkit-backdrop-filter:blur({f});background:rgba({d},{d},{d},{s});pointer-events:none", .{ corners, sigma, sigma, dom.ch(b.tint.r), dom.ch(b.tint.g), dom.ch(b.tint.b), dom.alpha(&abuf, b.tint.a) });
+        try self.ruleDiv(style, decl);
+    }
+
+    /// A div with `style` and a class whose rule holds `decl`.
+    fn ruleDiv(self: *Builder, style: []const u8, decl: []const u8) !void {
+        const hash = std.hash.Wyhash.hash(0, decl);
+        const cls = try self.arena.print("pb-{x}", .{hash});
+        std.debug.assert(cls.len <= class_len);
+
+        const attrs = try self.arena.alloc(Attr, 1);
+        attrs[0] = .{ .name = "class", .value = cls };
+        try self.add(.{ .kind = .element, .tag = "div", .style = style, .attrs = attrs });
+
+        for (self.rules.items) |rule| {
+            if (rule.hash == hash) return;
+        }
+        try self.rules.append(self.arena, .{ .hash = hash, .css = try self.arena.print(".{s}{{{s}}}", .{ cls, decl }) });
     }
 
     fn image(self: *Builder, img: display_list.ImagePrimitive) !void {
@@ -295,7 +390,13 @@ const Builder = struct {
             if (run.italic and !font_ptr.isItalic()) ";font-style:italic" else "",
             if (run.underline) ";text-decoration:underline" else "",
         });
-        try self.add(.{ .kind = .element, .tag = "div", .style = style, .text = try self.arena.dupe(u8, run.text) });
+        try self.add(.{
+            .kind = .element,
+            .tag = "div",
+            .style = style,
+            .text = try self.arena.dupe(u8, run.text),
+            .attrs = if (run.accessibility_hidden) &.{.{ .name = "aria-hidden", .value = "true" }} else &.{},
+        });
         for (self.fonts.items) |seen| {
             if (seen.id == font_ptr.id) return;
         }
@@ -308,13 +409,23 @@ const Builder = struct {
         attrs[0] = .{ .name = "data-phantom-scroll", .value = try self.arena.print("{d}", .{self.regions}) };
         // The outer div is the scrolling window. The inner div is the full
         // content area that scrolls inside it.
+        const overflow_x = if (sr.content.width > sr.viewport.width) "scroll" else "hidden";
+        const overflow_y = if (sr.content.height > sr.viewport.height) "scroll" else "hidden";
+        const scrollbar = if (sr.scrollbar) |colors| blk: {
+            var thumb_alpha: [16]u8 = undefined;
+            var track_alpha: [16]u8 = undefined;
+            break :blk try self.arena.print(";scrollbar-width:thin;scrollbar-color:rgba({d},{d},{d},{s}) rgba({d},{d},{d},{s})", .{
+                dom.ch(colors.thumb.r), dom.ch(colors.thumb.g), dom.ch(colors.thumb.b), dom.alpha(&thumb_alpha, colors.thumb.a),
+                dom.ch(colors.track.r), dom.ch(colors.track.g), dom.ch(colors.track.b), dom.alpha(&track_alpha, colors.track.a),
+            });
+        } else "";
         const outer: Node = .{
             .kind = .element,
             .tag = "div",
-            .style = try self.arena.print("position:absolute;left:{f};top:{f};width:{f};height:{f};overflow:scroll", .{ dom.rem(sr.viewport.x - o.x), dom.rem(sr.viewport.y - o.y), dom.rem(sr.viewport.width), dom.rem(sr.viewport.height) }),
+            .style = try self.arena.print("position:absolute;left:{f};top:{f};width:{f};height:{f};overflow-x:{s};overflow-y:{s}{s}{s}{s}", .{ dom.rem(sr.viewport.x - o.x), dom.rem(sr.viewport.y - o.y), dom.rem(sr.viewport.width), dom.rem(sr.viewport.height), overflow_x, overflow_y, scrollbar, if (sr.inert) ";pointer-events:none" else "", if (sr.host_scroll_anchor) "" else ";overflow-anchor:none" }),
             .attrs = attrs,
             .key = sr.handlers,
-            .scroll = .{ .offset = sr.offset, .moved = sr.moved, .handlers = sr.handlers },
+            .scroll = .{ .offset = sr.offset, .moved = sr.moved, .handlers = if (sr.inert) null else sr.handlers, .inert = sr.inert },
         };
         const inner: Node = .{
             .kind = .element,
@@ -333,11 +444,245 @@ const Builder = struct {
         const node: Node = .{
             .kind = .element,
             .tag = "div",
-            .style = try self.arena.print("position:absolute;left:{f};top:{f};width:{f};height:{f};border-radius:{f};overflow:hidden", .{ dom.rem(cr.rect.x - o.x), dom.rem(cr.rect.y - o.y), dom.rem(cr.rect.width), dom.rem(cr.rect.height), dom.rem(cr.radius) }),
+            .style = try self.arena.print("position:absolute;left:{f};top:{f};width:{f};height:{f};border-radius:{f};overflow:hidden{s}", .{ dom.rem(cr.rect.x - o.x), dom.rem(cr.rect.y - o.y), dom.rem(cr.rect.width), dom.rem(cr.rect.height), dom.rem(cr.radius), if (cr.pointer_transparent) ";pointer-events:none" else "" }),
         };
         _ = self.open(.{ .node = node, .origin = .{ .x = cr.rect.x, .y = cr.rect.y } }, "clip region nesting exceeded max_region_depth, region skipped");
     }
 };
+
+fn isSliderStep(delta: f64, step: f64) bool {
+    const count = delta / step;
+    return std.math.isFinite(count) and @abs(@round(count) - count) <= count * std.math.floatEps(f64) * 4;
+}
+
+fn semanticNodes(arena: std.mem.Allocator, nodes: []const semantics.Node, index: *usize, parent: ?semantics.Id, depth: usize) error{OutOfMemory}![]const Node {
+    var children: std.ArrayList(Node) = .empty;
+    while (index.* < nodes.len and nodes[index.*].parent == parent) {
+        const node = nodes[index.*];
+        index.* += 1;
+        const properties = node.properties;
+        var attrs: std.ArrayList(Attr) = .empty;
+        const id = try arena.print("{d}", .{node.id});
+        try attrs.append(arena, .{ .name = "data-phantom-semantic-id", .value = id });
+        try attrs.append(arena, .{ .name = "data-phantom-focused", .value = if (node.focused) "true" else "false" });
+        if (node.focusable) try attrs.append(arena, .{ .name = "tabindex", .value = "-1" });
+        if (properties.name.len != 0) {
+            try attrs.append(arena, .{ .name = "aria-label", .value = try arena.dupe(u8, properties.name) });
+        }
+        if (properties.disabled) try attrs.append(arena, .{ .name = "disabled", .value = "" });
+        if (properties.has_listbox) try attrs.append(arena, .{ .name = "aria-haspopup", .value = "listbox" });
+        if (properties.has_dialog) try attrs.append(arena, .{ .name = "aria-haspopup", .value = "dialog" });
+        if (properties.current_date) try attrs.append(arena, .{ .name = "aria-current", .value = "date" });
+        if (properties.has_menu) try attrs.append(arena, .{ .name = "aria-haspopup", .value = "menu" });
+        if (properties.expanded) |expanded| {
+            try attrs.append(arena, .{ .name = "aria-expanded", .value = if (expanded) "true" else "false" });
+        }
+        if (properties.disclosure_id) |disclosure_id| {
+            const panel_id = try arena.print("phantom-disclosure-{d}", .{disclosure_id});
+            if (properties.expanded == null) {
+                try attrs.append(arena, .{ .name = "id", .value = panel_id });
+            } else if (properties.expanded.?) {
+                try attrs.append(arena, .{ .name = "aria-controls", .value = panel_id });
+            }
+        }
+        if (properties.current_page) try attrs.append(arena, .{ .name = "aria-current", .value = "page" });
+        if (properties.required) try attrs.append(arena, .{ .name = "aria-required", .value = "true" });
+        if (properties.error_message.len != 0) try attrs.append(arena, .{ .name = "aria-invalid", .value = "true" });
+        const detail = if (properties.error_message.len > 0) properties.error_message else if (properties.has_listbox) properties.value else properties.description;
+        if (detail.len > 0) {
+            const detail_id = try arena.print("phantom-detail-{s}", .{id});
+            try attrs.append(arena, .{ .name = "aria-describedby", .value = detail_id });
+            try children.append(arena, .{
+                .kind = .element,
+                .tag = "span",
+                .attrs = try arena.dupe(Attr, &.{ .{ .name = "id", .value = detail_id }, .{ .name = "hidden", .value = "" } }),
+                .text = try arena.dupe(u8, detail),
+            });
+        }
+        if (properties.role == .text_field) {
+            try children.append(arena, .{
+                .kind = .element,
+                .tag = "span",
+                .attrs = &.{
+                    .{ .name = "aria-live", .value = "polite" },
+                    .{ .name = "aria-atomic", .value = "true" },
+                },
+                .text = if (node.focused) try arena.dupe(u8, properties.error_message) else "",
+            });
+        }
+        var tag: []const u8 = "div";
+        var text_value: []const u8 = "";
+        switch (properties.role) {
+            .radio_group => try attrs.append(arena, .{ .name = "role", .value = "radiogroup" }),
+            .tab_list => try attrs.append(arena, .{ .name = "role", .value = "tablist" }),
+            .tab, .tab_panel => {
+                const tab = properties.tab.?;
+                const tab_id = try arena.print("phantom-tab-{d}-{d}", .{ tab.group, tab.index });
+                const panel_id = try arena.print("phantom-panel-{d}-{d}", .{ tab.group, tab.index });
+                if (properties.role == .tab) {
+                    tag = "button";
+                    try attrs.appendSlice(arena, &.{
+                        .{ .name = "type", .value = "button" },
+                        .{ .name = "role", .value = "tab" },
+                        .{ .name = "id", .value = tab_id },
+                        .{ .name = "aria-selected", .value = if (tab.selected) "true" else "false" },
+                    });
+                    if (tab.selected) try attrs.append(arena, .{ .name = "aria-controls", .value = panel_id });
+                } else try attrs.appendSlice(arena, &.{
+                    .{ .name = "role", .value = "tabpanel" },
+                    .{ .name = "id", .value = panel_id },
+                    .{ .name = "aria-labelledby", .value = tab_id },
+                });
+            },
+            .group => try attrs.append(arena, .{ .name = "role", .value = "group" }),
+            .navigation, .main, .form => try attrs.append(arena, .{ .name = "role", .value = @tagName(properties.role) }),
+            .heading => try attrs.appendSlice(arena, &.{
+                .{ .name = "role", .value = "heading" },
+                .{ .name = "aria-level", .value = try arena.print("{d}", .{@backingInt(properties.heading_level)}) },
+            }),
+            .table => {
+                const table = properties.table.?;
+                try attrs.appendSlice(arena, &.{
+                    .{ .name = "role", .value = "grid" },
+                    .{ .name = "aria-rowcount", .value = try arena.print("{d}", .{table.rows + 1}) },
+                    .{ .name = "aria-colcount", .value = try arena.print("{d}", .{table.columns}) },
+                });
+                if (table.selected_at != null) try attrs.append(arena, .{ .name = "aria-multiselectable", .value = "true" });
+            },
+            .table_row => {
+                try attrs.appendSlice(arena, &.{
+                    .{ .name = "role", .value = "row" },
+                    .{ .name = "aria-rowindex", .value = try arena.print("{d}", .{if (properties.row_index) |row| row + 2 else 1}) },
+                });
+                if (properties.selected) |selected| try attrs.append(arena, .{ .name = "aria-selected", .value = if (selected) "true" else "false" });
+            },
+            .column_header => {
+                const header = properties.header.?;
+                if (properties.activate != null) {
+                    tag = "button";
+                    try attrs.append(arena, .{ .name = "type", .value = "button" });
+                }
+                try attrs.appendSlice(arena, &.{
+                    .{ .name = "role", .value = "columnheader" },
+                    .{ .name = "aria-colindex", .value = try arena.print("{d}", .{header.index + 1}) },
+                });
+                if (header.sort) |sort| try attrs.append(arena, .{ .name = "aria-sort", .value = @tagName(sort) });
+            },
+            .table_cell => {
+                try attrs.appendSlice(arena, &.{
+                    .{ .name = "role", .value = "gridcell" },
+                    .{ .name = "aria-colindex", .value = try arena.print("{d}", .{properties.column_index.? + 1}) },
+                });
+                if (properties.selected) |selected| try attrs.append(arena, .{ .name = "aria-selected", .value = if (selected) "true" else "false" });
+            },
+            .dialog => try attrs.appendSlice(arena, &.{
+                .{ .name = "role", .value = "dialog" },
+                .{ .name = "aria-modal", .value = "true" },
+            }),
+            .menu => try attrs.append(arena, .{ .name = "role", .value = "menu" }),
+            .tree => try attrs.append(arena, .{ .name = "role", .value = "tree" }),
+            .tree_item => {
+                try attrs.appendSlice(arena, &.{
+                    .{ .name = "role", .value = "treeitem" },
+                    .{ .name = "aria-level", .value = try arena.print("{d}", .{properties.tree_level orelse 1}) },
+                });
+                if (properties.selected) |selected| try attrs.append(arena, .{ .name = "aria-selected", .value = if (selected) "true" else "false" });
+            },
+            .listbox => {
+                try attrs.append(arena, .{ .name = "role", .value = "listbox" });
+                if (properties.multiselectable) try attrs.append(arena, .{ .name = "aria-multiselectable", .value = "true" });
+            },
+            .option => {
+                tag = "button";
+                try attrs.appendSlice(arena, &.{
+                    .{ .name = "type", .value = "button" },
+                    .{ .name = "role", .value = "option" },
+                    .{ .name = "aria-selected", .value = if (properties.selected == true) "true" else "false" },
+                });
+            },
+            .link => try attrs.append(arena, .{ .name = "role", .value = "link" }),
+            .button, .switch_control, .menu_item, .radio_button => {
+                tag = "button";
+                try attrs.append(arena, .{ .name = "type", .value = "button" });
+                if (properties.role == .menu_item) try attrs.append(arena, .{ .name = "role", .value = "menuitem" });
+                if (properties.role == .switch_control or properties.role == .radio_button) try attrs.appendSlice(arena, &.{
+                    .{ .name = "role", .value = if (properties.role == .radio_button) "radio" else "switch" },
+                    .{ .name = "aria-checked", .value = if (properties.checked) "true" else "false" },
+                });
+            },
+            .separator => {
+                const range = properties.range.?;
+                try attrs.appendSlice(arena, &.{
+                    .{ .name = "role", .value = "separator" },
+                    .{ .name = "aria-orientation", .value = "vertical" },
+                    .{ .name = "aria-valuemin", .value = try arena.print("{d}", .{range.minimum}) },
+                    .{ .name = "aria-valuemax", .value = try arena.print("{d}", .{range.maximum}) },
+                    .{ .name = "aria-valuenow", .value = try arena.print("{d}", .{range.current}) },
+                });
+            },
+            .slider => {
+                tag = "input";
+                const range = properties.range.?;
+                const value = try arena.print("{d}", .{range.current});
+                const step = if (range.step > 0 and
+                    isSliderStep(range.maximum - range.minimum, range.step) and
+                    isSliderStep(range.current - range.minimum, range.step))
+                    try arena.print("{d}", .{range.step})
+                else
+                    "any";
+                try attrs.appendSlice(arena, &.{
+                    .{ .name = "type", .value = "range" },
+                    .{ .name = "min", .value = try arena.print("{d}", .{range.minimum}) },
+                    .{ .name = "max", .value = try arena.print("{d}", .{range.maximum}) },
+                    .{ .name = "step", .value = step },
+                    .{ .name = "value", .value = value },
+                    .{ .name = "data-phantom-range", .value = value },
+                });
+                if (range.text.len != 0) {
+                    try attrs.append(arena, .{ .name = "aria-valuetext", .value = try arena.dupe(u8, range.text) });
+                }
+            },
+            .text_field => {
+                const value = if (properties.protected) "" else try arena.dupe(u8, properties.value);
+                try attrs.append(arena, .{ .name = "data-phantom-value", .value = value });
+                if (properties.multiline and !properties.protected) {
+                    tag = "textarea";
+                    text_value = value;
+                } else {
+                    tag = "input";
+                    try attrs.appendSlice(arena, &.{
+                        .{ .name = "type", .value = if (properties.protected) "password" else "text" },
+                        .{ .name = "value", .value = value },
+                    });
+                }
+            },
+        }
+        const first_child = index.*;
+        // Deep custom hierarchies still expose their descendants. Flatten the
+        // tail before reaching the DOM walker's recursion limit.
+        const descendants = try semanticNodes(arena, nodes, index, node.id, depth + 1);
+        const nested = depth < max_region_depth and std.mem.eql(u8, tag, "div");
+        if (properties.activate != null and !properties.disabled) {
+            try attrs.append(arena, .{ .name = "data-phantom-activate", .value = "" });
+        }
+        try children.append(arena, .{
+            .kind = .element,
+            .tag = tag,
+            .style = if (first_child == index.* or !nested)
+                try arena.print("position:absolute;left:{f};top:{f};width:{f};height:{f}", .{
+                    dom.rem(node.bounds.x), dom.rem(node.bounds.y), dom.rem(node.bounds.width), dom.rem(node.bounds.height),
+                })
+            else
+                "",
+            .key = @ptrFromInt(node.id),
+            .attrs = attrs.items,
+            .text = text_value,
+            .children = if (nested) descendants else &.{},
+        });
+        if (!nested) try children.appendSlice(arena, descendants);
+    }
+    return children.items;
+}
 
 /// Build the tree for one frame. Every string and slice in the tree is in
 /// `arena`, so the tree does not borrow from `list`. `sink` gets a fault for
@@ -352,6 +697,8 @@ pub fn build(arena: std.mem.Allocator, list: display_list.DisplayList, viewport:
 
     for (list.primitives.items) |p| switch (p) {
         .rrect => |r| try b.rrect(r),
+        .shadow => |s| try b.shadow(s),
+        .backdrop_blur => |blur| try b.backdropBlur(blur),
         .image => |img| try b.image(img),
         // A hosted client texture has no representation in a browser build.
         .texture => {},
@@ -364,6 +711,36 @@ pub fn build(arena: std.mem.Allocator, list: display_list.DisplayList, viewport:
     // A region with no pop still keeps its content.
     while (b.depth > 0) try b.close();
 
+    if (list.semantics.len != 0) {
+        var index: usize = 0;
+        const overlay: Node = .{
+            .kind = .element,
+            .tag = "div",
+            .style = "position:absolute;inset:0;overflow:hidden;opacity:0;pointer-events:none",
+            .attrs = &.{.{ .name = "data-phantom-accessibility", .value = "" }},
+            .children = try semanticNodes(arena, list.semantics, &index, null, 0),
+        };
+        b.count += countNodes(overlay) - 1;
+        try b.add(overlay);
+    }
+    // Keep the live region mounted before the first update. Replacing the
+    // child also lets identical messages be announced on separate actions.
+    if (list.announcement) |announcement| {
+        const status: Node = .{
+            .kind = .element,
+            .tag = "div",
+            .style = "position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)",
+            .attrs = &.{ .{ .name = "role", .value = "status" }, .{ .name = "aria-atomic", .value = "true" } },
+            .children = if (announcement.sequence == 0) &.{} else try arena.dupe(Node, &.{.{
+                .kind = .element,
+                .tag = "span",
+                .key = @ptrFromInt(announcement.sequence),
+                .text = try arena.dupe(u8, announcement.message),
+            }}),
+        };
+        b.count += status.children.len;
+        try b.add(status);
+    }
     var root = b.stack[0].node;
     root.children = b.stack[0].children.items;
     return .{ .root = root, .rules = b.rules.items, .count = b.count, .fonts = b.fonts.items, .background = bg };
@@ -444,6 +821,7 @@ test "vdom: a scroll region is an outer node with its key and one inner node hol
         .viewport = .{ .x = 10, .y = 20, .width = 100, .height = 50 },
         .offset = .{ .x = 0, .y = 7 },
         .content = .{ .width = 100, .height = 300 },
+        .scrollbar = .{ .thumb = geometry.Color.rgb(1, 0, 0), .track = geometry.Color.rgb(0, 0, 0) },
         .handlers = &handlers,
         .moved = 3,
     } });
@@ -454,7 +832,7 @@ test "vdom: a scroll region is an outer node with its key and one inner node hol
 
     try std.testing.expectEqual(@as(usize, 2), tree.root.children.len);
     const outer = tree.root.children[0];
-    try std.testing.expectEqualStrings("position:absolute;left:0.625rem;top:1.25rem;width:6.25rem;height:3.125rem;overflow:scroll", outer.style);
+    try std.testing.expectEqualStrings("position:absolute;left:0.625rem;top:1.25rem;width:6.25rem;height:3.125rem;overflow-x:hidden;overflow-y:scroll;scrollbar-width:thin;scrollbar-color:rgba(255,0,0,1) rgba(0,0,0,1)", outer.style);
     try std.testing.expectEqual(@as(?*const anyopaque, &handlers), outer.key);
     try std.testing.expectEqual(@as(u32, 3), outer.scroll.?.moved);
     try std.testing.expectEqual(@as(f32, 7), outer.scroll.?.offset.y);
@@ -677,4 +1055,206 @@ test "vdom: a font family comes from the font bytes, so two loads of one file sh
     // A literal, so a change in the hash or a target that hashes differently fails here.
     try std.testing.expectEqualStrings("pf-0b107d216918b3e5", fontFamily(&fam_a, &a));
     try std.testing.expectEqualStrings(fontFamily(&fam_a, &a), fontFamily(&fam_b, &b));
+}
+
+const test_stops = [_]display_list.GradientStop{
+    .{ .offset = 0, .color = geometry.Color.rgb(1, 0, 0) },
+    .{ .offset = 1, .color = geometry.Color.rgb(0, 0, 1) },
+};
+
+test "vdom: a gradient rrect is one div with a class whose rule has the linear gradient" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var list: display_list.DisplayList = .{};
+    defer list.deinit(gpa);
+    try list.append(gpa, .{ .rrect = .{
+        .rect = .{ .x = 10, .y = 20, .width = 30, .height = 40 },
+        .radius = 4,
+        .color = geometry.Color.rgb(0, 1, 0),
+        .gradient = .{ .stops = &test_stops },
+    } });
+    const tree = try testBuild(arena_state.allocator(), list);
+    try std.testing.expectEqual(@as(usize, 1), tree.root.children.len);
+    const node = tree.root.children[0];
+    // The color is not drawn, and an element style would hide the class rule.
+    try std.testing.expectEqualStrings("position:absolute;left:0.625rem;top:1.25rem;width:1.875rem;height:2.5rem;border-radius:0.25rem", node.style);
+    try std.testing.expectEqual(@as(usize, 1), node.attrs.len);
+    const cls = node.attrs[0].value;
+    try std.testing.expect(std.mem.startsWith(u8, cls, "pb-"));
+    try std.testing.expectEqual(@as(usize, 1), tree.rules.len);
+    var want: [160]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        try std.fmt.bufPrint(&want, ".{s}{{background-image:linear-gradient(180deg,rgba(255,0,0,1) 0%,rgba(0,0,255,1) 100%)}}", .{cls}),
+        tree.rules[0].css,
+    );
+}
+
+test "vdom: two equal gradients share a class and one rule, another angle gets its own" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var list: display_list.DisplayList = .{};
+    defer list.deinit(gpa);
+    const other_stops = test_stops;
+    try list.append(gpa, .{ .rrect = .{ .rect = .{ .x = 0, .y = 0, .width = 8, .height = 8 }, .radius = 0, .color = .{}, .gradient = .{ .stops = &test_stops } } });
+    try list.append(gpa, .{ .rrect = .{ .rect = .{ .x = 0, .y = 8, .width = 8, .height = 8 }, .radius = 0, .color = .{}, .gradient = .{ .stops = &other_stops } } });
+    try list.append(gpa, .{ .rrect = .{ .rect = .{ .x = 0, .y = 16, .width = 8, .height = 8 }, .radius = 0, .color = .{}, .gradient = .{ .angle = 90, .stops = &test_stops } } });
+    const tree = try testBuild(arena_state.allocator(), list);
+    const a = tree.root.children[0].attrs[0].value;
+    const b = tree.root.children[1].attrs[0].value;
+    const c = tree.root.children[2].attrs[0].value;
+    try std.testing.expectEqualStrings(a, b);
+    try std.testing.expect(!std.mem.eql(u8, a, c));
+    try std.testing.expectEqual(@as(usize, 2), tree.rules.len);
+    try std.testing.expect(std.mem.indexOf(u8, tree.rules[1].css, "linear-gradient(90deg,") != null);
+}
+
+test "vdom: corners write a four value border radius in the class rule and none in the style" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var list: display_list.DisplayList = .{};
+    defer list.deinit(gpa);
+    try list.append(gpa, .{ .rrect = .{
+        .rect = .{ .x = 0, .y = 0, .width = 32, .height = 32 },
+        .radius = 4,
+        .color = geometry.Color.rgb(1, 0, 0),
+        .corners = .{ .tl = 0, .tr = 2, .br = 4, .bl = 6 },
+        .hover_color = geometry.Color.rgb(0, 1, 0),
+    } });
+    const tree = try testBuild(arena_state.allocator(), list);
+    const node = tree.root.children[0];
+    try std.testing.expectEqualStrings("position:absolute;left:0;top:0;width:2rem;height:2rem;background:rgba(255,0,0,1)", node.style);
+    const cls = node.attrs[0].value;
+    var want: [192]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        try std.fmt.bufPrint(&want, ".{0s}{{border-radius:0 0.125rem 0.25rem 0.375rem}}.{0s}:hover{{background:rgba(0,255,0,1) !important}}.{0s}{{cursor:pointer}}", .{cls}),
+        tree.rules[0].css,
+    );
+}
+
+test "vdom: a stroke ignores the gradient and keeps its solid border" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var list: display_list.DisplayList = .{};
+    defer list.deinit(gpa);
+    try list.append(gpa, .{ .rrect = .{
+        .rect = .{ .x = 0, .y = 0, .width = 16, .height = 16 },
+        .radius = 0,
+        .color = geometry.Color.rgb(1, 0, 0),
+        .stroke_width = 2,
+        .gradient = .{ .stops = &test_stops },
+    } });
+    const tree = try testBuild(arena_state.allocator(), list);
+    const node = tree.root.children[0];
+    try std.testing.expect(std.mem.indexOf(u8, node.style, "border:0.125rem solid rgba(255,0,0,1)") != null);
+    try std.testing.expectEqual(@as(usize, 0), node.attrs.len);
+    try std.testing.expectEqual(@as(usize, 0), tree.rules.len);
+}
+
+const test_shadow: display_list.Shadow = .{
+    .rect = .{ .x = 16, .y = 32, .width = 64, .height = 48 },
+    .radius = 8,
+    .offset = .{ .x = 0, .y = 4 },
+    .blur = 8,
+    .spread = 2,
+    .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.3 },
+};
+
+test "vdom: a shadow is a div the size of its rect before the surface, with a box shadow rule" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var list: display_list.DisplayList = .{};
+    defer list.deinit(gpa);
+    try list.append(gpa, .{ .shadow = test_shadow });
+    try list.append(gpa, .{ .rrect = .{ .rect = test_shadow.rect, .radius = 8, .color = geometry.Color.rgb(1, 1, 1) } });
+    const tree = try testBuild(arena_state.allocator(), list);
+    try std.testing.expectEqual(@as(usize, 2), tree.root.children.len);
+    const node = tree.root.children[0];
+    try std.testing.expectEqualStrings("position:absolute;left:1rem;top:2rem;width:4rem;height:3rem;border-radius:0.5rem", node.style);
+    const cls = node.attrs[0].value;
+    try std.testing.expect(std.mem.startsWith(u8, cls, "pb-"));
+    try std.testing.expectEqual(@as(usize, 1), tree.rules.len);
+    var want: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        try std.fmt.bufPrint(&want, ".{s}{{box-shadow:0 0.25rem 0.5rem 0.125rem rgba(0,0,0,0.3);pointer-events:none}}", .{cls}),
+        tree.rules[0].css,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, tree.root.children[1].style, "background:rgba(255,255,255,1)") != null);
+}
+
+test "vdom: equal shadows share one rule, and offset, blur, spread and color each make a new one" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var list: display_list.DisplayList = .{};
+    defer list.deinit(gpa);
+    var moved = test_shadow;
+    moved.rect.y += 100;
+    var dx = test_shadow;
+    dx.offset.x = 1;
+    var blur = test_shadow;
+    blur.blur = 9;
+    var spread = test_shadow;
+    spread.spread = 0;
+    var color = test_shadow;
+    color.color.a = 0.5;
+    for ([_]display_list.Shadow{ test_shadow, moved, dx, blur, spread, color }) |s| try list.append(gpa, .{ .shadow = s });
+    const tree = try testBuild(arena_state.allocator(), list);
+    const kids = tree.root.children;
+    try std.testing.expectEqualStrings(kids[0].attrs[0].value, kids[1].attrs[0].value);
+    for (kids[2..], 2..) |a, i| {
+        for (kids[0..i]) |b| try std.testing.expect(!std.mem.eql(u8, a.attrs[0].value, b.attrs[0].value));
+    }
+    try std.testing.expectEqual(@as(usize, 5), tree.rules.len);
+}
+
+test "vdom: a backdrop blur is a div with the blur and the tint in its class rule" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var list: display_list.DisplayList = .{};
+    defer list.deinit(gpa);
+    try list.append(gpa, .{ .backdrop_blur = .{
+        .rect = .{ .x = 16, .y = 32, .width = 64, .height = 48 },
+        .radius = 8,
+        .sigma = 12,
+        .tint = .{ .r = 1, .g = 1, .b = 1, .a = 0.2 },
+    } });
+    const tree = try testBuild(arena_state.allocator(), list);
+    const node = tree.root.children[0];
+    try std.testing.expectEqualStrings("position:absolute;left:1rem;top:2rem;width:4rem;height:3rem;border-radius:0.5rem", node.style);
+    const cls = node.attrs[0].value;
+    try std.testing.expectEqual(@as(usize, 1), tree.rules.len);
+    var want: [192]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        try std.fmt.bufPrint(&want, ".{s}{{backdrop-filter:blur(0.75rem);-webkit-backdrop-filter:blur(0.75rem);background:rgba(255,255,255,0.2);pointer-events:none}}", .{cls}),
+        tree.rules[0].css,
+    );
+}
+
+test "vdom: a backdrop blur with corners puts them in its class rule" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var list: display_list.DisplayList = .{};
+    defer list.deinit(gpa);
+    try list.append(gpa, .{ .backdrop_blur = .{
+        .rect = .{ .x = 16, .y = 32, .width = 64, .height = 48 },
+        .radius = 8,
+        .sigma = 12,
+        .tint = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+        .corners = .{ .tl = 0, .tr = 8, .br = 8, .bl = 0 },
+    } });
+    const tree = try testBuild(arena_state.allocator(), list);
+    const node = tree.root.children[0];
+    try std.testing.expectEqualStrings("position:absolute;left:1rem;top:2rem;width:4rem;height:3rem", node.style);
+    var want: [192]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        try std.fmt.bufPrint(&want, ".{s}{{border-radius:0 0.5rem 0.5rem 0;backdrop-filter:blur(0.75rem);-webkit-backdrop-filter:blur(0.75rem);background:rgba(0,0,0,0);pointer-events:none}}", .{node.attrs[0].value}),
+        tree.rules[0].css,
+    );
 }

@@ -6,7 +6,9 @@
 
 const std = @import("std");
 const dbus = @import("dbus");
+const atspi = @import("atspi.zig");
 const platform = @import("../platform.zig");
+const WaylandClipboard = @import("wayland_clipboard.zig");
 pub const Settings = @import("zon_settings.zig").Store;
 
 const portal_name = "org.freedesktop.portal.Desktop";
@@ -58,6 +60,8 @@ pub const Host = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     session_bus_address: ?[]const u8,
+    accessibility: ?*atspi.Bridge = null,
+    clipboard: ?WaylandClipboard = null,
     settings: ?Settings = null,
     connectivity_cache: ?platform.Connectivity = null,
     connectivity_checked_ns: i96 = std.math.minInt(i96),
@@ -98,12 +102,8 @@ pub const Host = struct {
         environ: *const std.process.Environ.Map,
         app_id: []const u8,
     ) !Host {
-        var host = Host{
-            .gpa = gpa,
-            .io = io,
-            .session_bus_address = session_bus_address,
-            .settings = try Settings.initXdg(gpa, io, environ, app_id),
-        };
+        var host = Host.init(gpa, io, session_bus_address);
+        host.settings = try Settings.initXdg(gpa, io, environ, app_id);
         errdefer host.settings.?.deinit();
         errdefer if (host.user_name) |value| gpa.free(value);
         errdefer if (host.display_name) |value| gpa.free(value);
@@ -116,12 +116,95 @@ pub const Host = struct {
     }
 
     pub fn deinit(self: *Host) void {
+        if (self.clipboard) |*clipboard| clipboard.deinit();
+        if (self.accessibility) |bridge| bridge.deinit();
         if (self.settings) |*settings| settings.deinit();
         if (self.user_name) |value| self.gpa.free(value);
         if (self.display_name) |value| self.gpa.free(value);
         if (self.avatar) |value| self.gpa.free(value);
         if (self.system_name) |value| self.gpa.free(value);
         self.* = undefined;
+    }
+
+    pub fn startAccessibility(self: *Host, title: []const u8, root: *@import("../widget.zig").Element, focus: *@import("../focus.zig").FocusManager) !void {
+        var loop = try dbus.event_loop.EventLoop.init(self.gpa);
+        defer loop.deinit();
+        const bus = try self.connect(&loop);
+        defer bus.deinit();
+        const Lookup = struct {
+            bytes: [512]u8 = undefined,
+            len: usize = 0,
+            done: bool = false,
+
+            fn reply(ctx: ?*anyopaque, conn: *dbus.connection.Connection, message: ?*const dbus.Message) void {
+                const out: *@This() = @ptrCast(@alignCast(ctx.?));
+                out.done = true;
+                const msg = message orelse return;
+                if (msg.msg_type != .method_return) return;
+                var reader = dbus.Reader.init(msg.body, conn.endian);
+                const address = reader.string() catch return;
+                if (address.len > out.bytes.len) return;
+                @memcpy(out.bytes[0..address.len], address);
+                out.len = address.len;
+            }
+        };
+        var lookup = Lookup{};
+        _ = try bus.call(.{
+            .msg_type = .method_call,
+            .serial = 0,
+            .destination = "org.a11y.Bus",
+            .path = "/org/a11y/bus",
+            .interface = "org.a11y.Bus",
+            .member = "GetAddress",
+        }, Lookup.reply, &lookup);
+        for (0..40) |_| {
+            if (lookup.done) break;
+            _ = loop.dispatch(25);
+        }
+        if (lookup.len == 0) return error.AccessibilityBusUnavailable;
+        self.accessibility = try atspi.Bridge.init(self.gpa, self.io, lookup.bytes[0..lookup.len], title, root, focus);
+    }
+
+    pub fn poll(self: *Host) void {
+        if (self.clipboard) |*clipboard| {
+            clipboard.poll() catch {
+                clipboard.unavailable();
+                clipboard.deinit();
+                self.clipboard = null;
+            };
+        }
+        if (self.accessibility) |bridge| bridge.poll();
+    }
+
+    pub fn prepareAccessibilityFrame(self: *Host) void {
+        if (self.accessibility) |bridge| bridge.prepareFrame();
+    }
+
+    pub fn finishAccessibilityFrame(self: *Host) void {
+        if (self.accessibility) |bridge| bridge.finishFrame();
+    }
+
+    pub fn configureClipboard(self: *Host, environ: *const std.process.Environ.Map) void {
+        if (self.clipboard != null) return;
+        const display = environ.get("WAYLAND_DISPLAY") orelse return;
+        if (display.len == 0) return;
+        var path_buffer: [4096]u8 = undefined;
+        const path = @import("wayland").client.resolveSocketPath(environ, &path_buffer) catch return;
+        self.clipboard = WaylandClipboard.init(self.gpa, self.io, path) catch return;
+    }
+
+    fn readClipboard(ctx: *anyopaque, sink: platform.ClipboardReadSink) bool {
+        const self: *Host = @ptrCast(@alignCast(ctx));
+        return if (self.clipboard) |*clipboard| clipboard.read(sink) else false;
+    }
+
+    fn writeClipboard(ctx: *anyopaque, text: []const u8) bool {
+        const self: *Host = @ptrCast(@alignCast(ctx));
+        return if (self.clipboard) |*clipboard| clipboard.write(text) else false;
+    }
+
+    pub fn setAccessibilityActive(self: *Host, active: bool) void {
+        if (self.accessibility) |bridge| bridge.active = active;
     }
 
     pub fn asPlatform(self: *Host) platform.Platform {
@@ -154,6 +237,8 @@ pub const Host = struct {
             .restart_system = restartSystem,
             .power_off_system = powerOffSystem,
             .read_identity = readIdentity,
+            .read_clipboard = if (self.clipboard != null) readClipboard else null,
+            .write_clipboard = if (self.clipboard != null) writeClipboard else null,
         };
     }
 
@@ -1458,4 +1543,22 @@ test "Linux settings persist deterministic ZON and distinguish missing from empt
     try std.testing.expectError(error.BufferTooSmall, loaded.read("theme", buf[0..2]));
     try loaded.remove("theme");
     try std.testing.expect((try loaded.read("theme", &buf)) == null);
+}
+
+test "Linux rejects unreadable XDG settings without leaking the path" {
+    const gpa = std.testing.allocator;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    try temp.dir.createDirPath(std.testing.io, "org.example.phantom.test");
+    try temp.dir.writeFile(std.testing.io, .{
+        .sub_path = "org.example.phantom.test/settings.zon",
+        .data = "invalid ZON",
+    });
+    const path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{temp.sub_path});
+    defer gpa.free(path);
+
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("XDG_CONFIG_HOME", path);
+    try std.testing.expectError(error.ParseZon, Settings.initXdg(gpa, std.testing.io, &env, "org.example.phantom.test"));
 }

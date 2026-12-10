@@ -102,6 +102,38 @@ test "the focused node sees every key, including Tab" {
     try std.testing.expect(m.current == &h1);
 }
 
+test "arrows respect the scroll axis, child key handling, and scope boundaries" {
+    const Child = struct {
+        fn onKey(_: *anyopaque, ev: input.KeyEvent) bool {
+            return ev.keysym == .right;
+        }
+    };
+    const gpa = std.testing.allocator;
+    var dummy: u8 = 0;
+    var scope = FocusHandlers{ .ctx = &dummy, .arrow_navigation = .horizontal };
+    var first = FocusHandlers{ .ctx = &dummy, .parent = &scope, .on_key = Child.onKey };
+    var skipped = FocusHandlers{ .ctx = &dummy, .parent = &scope, .sequential = false };
+    var last = FocusHandlers{ .ctx = &dummy, .parent = &scope };
+    var outside = FocusHandlers{ .ctx = &dummy };
+    var manager: FocusManager = .{};
+    defer manager.deinit(gpa);
+    try manager.order.appendSlice(gpa, &.{ &scope, &first, &skipped, &last, &outside });
+
+    try std.testing.expect(manager.focusNode(&scope));
+    try std.testing.expect(manager.dispatch(.{ .keysym = .right }));
+    try std.testing.expect(manager.current == &first);
+    try std.testing.expect(manager.dispatch(.{ .keysym = .right }));
+    try std.testing.expect(manager.current == &first);
+    try std.testing.expect(!manager.dispatch(.{ .keysym = .down }));
+    first.on_key = null;
+    try std.testing.expect(manager.dispatch(.{ .keysym = .right }));
+    try std.testing.expect(manager.current == &last);
+    try std.testing.expect(manager.dispatch(.{ .keysym = .right }));
+    try std.testing.expect(manager.current == &last);
+    try std.testing.expect(manager.dispatch(.{ .keysym = .tab }));
+    try std.testing.expect(manager.current == &outside);
+}
+
 test "a key the focused node refuses falls through to the traversal rules" {
     const gpa = std.testing.allocator;
     const Picky = struct {
@@ -229,6 +261,35 @@ test "the shortcut listeners are consulted last, after the tab traversal rule" {
     // Tab is a traversal rule and must claim the key before a listener ever sees it.
     try std.testing.expect(m.dispatch(.{ .keysym = .tab }));
     try std.testing.expect(!Listener.fired);
+}
+
+test "a key release reaches every listener release callback and no on_key" {
+    const gpa = std.testing.allocator;
+    const Listener = struct {
+        var released: u32 = 0;
+        var pressed: u32 = 0;
+        fn onKey(_: *anyopaque, _: input.KeyEvent) bool {
+            pressed += 1;
+            return true;
+        }
+        fn onRelease(_: *anyopaque, ev: input.KeyEvent) void {
+            if (ev.action == .release) released += 1;
+        }
+    };
+    Listener.released = 0;
+    Listener.pressed = 0;
+    var dummy: u8 = 0;
+    var a = FocusHandlers{ .ctx = &dummy, .on_key = Listener.onKey, .on_key_release = Listener.onRelease };
+    var b = FocusHandlers{ .ctx = &dummy, .on_key_release = Listener.onRelease };
+    var m = FocusManager{};
+    defer m.deinit(gpa);
+    try m.listeners.append(gpa, &a);
+    try m.listeners.append(gpa, &b);
+
+    const w = input.Keysym.fromCodepoint('w');
+    try std.testing.expect(!m.dispatch(.{ .keysym = w, .action = .release }));
+    try std.testing.expectEqual(@as(u32, 2), Listener.released);
+    try std.testing.expectEqual(@as(u32, 0), Listener.pressed);
 }
 
 test "forget drops a listener so a later key does not reach freed memory" {
@@ -638,6 +699,13 @@ const RenderObject = render_object.RenderObject;
 /// `PointerHandlers` carries one.
 pub const FocusHandlers = struct {
     ctx: *anyopaque,
+    /// Keep this handler in the ancestry for bubbling and revealing children
+    /// while omitting it from the traversal order's selectable stops.
+    sequential: bool = true,
+    /// Accept explicit focus requests while remaining outside Tab traversal.
+    programmatic: bool = false,
+    modal: bool = false,
+    modal_return: ?*FocusHandlers = null,
     /// True when this node accepts committed text from an input method. Platform
     /// hosts use this to decide whether focusing it should open a virtual keyboard.
     accepts_text_input: bool = false,
@@ -648,8 +716,19 @@ pub const FocusHandlers = struct {
     /// through the rest of `dispatch`, which ends at the focusable ancestors and the
     /// shortcut listeners.
     on_key: ?*const fn (ctx: *anyopaque, ev: input.KeyEvent) bool = null,
+    /// Called for every key release, on listeners only. A release never moves the
+    /// focus and is never used, so there is no return value.
+    on_key_release: ?*const fn (ctx: *anyopaque, ev: input.KeyEvent) void = null,
     on_text_input: ?*const fn (ctx: *anyopaque, ev: input.TextInputEvent) bool = null,
     on_focus_change: ?*const fn (ctx: *anyopaque, focused: bool) void = null,
+    /// Reveal a rectangle in this scrolling node's unscrolled content space.
+    reveal_child: ?*const fn (ctx: *anyopaque, rect: @import("geometry.zig").PhysicalRect) bool = null,
+    /// Use unmodified arrows to traverse this scope's descendants in tree order.
+    arrow_navigation: ?enum { vertical, horizontal, both } = null,
+    /// Treat this subtree as one Tab stop, returning to its last focused child.
+    tab_group: bool = false,
+    tab_last: ?*FocusHandlers = null,
+    tab_entry_id: ?*const fn (*anyopaque) ?[]const u8 = null,
     /// Returns false when this handler is temporarily unavailable, for example a
     /// disabled button, and must be skipped by `collect`. Null means always
     /// available. Checked fresh on every `collect`, which runs after every rebuild,
@@ -667,6 +746,8 @@ pub const FocusHandlers = struct {
     /// rectangle, which is what `ScrollController.showChild` needs to bring the node
     /// into view. Null when the installing widget did not supply it.
     node: ?*RenderObject = null,
+    /// Filled by collect so spatial navigation can locate a focused widget.
+    element: ?*Element = null,
     /// The nearest focusable ancestor. Filled in by `collect` from the element tree,
     /// so a widget must never set it: an install that did would be overwritten by
     /// the next collect anyway. `dispatch` walks this chain to offer a refused key
@@ -706,6 +787,14 @@ pub const OwnedId = struct {
 pub const FocusManager = struct {
     order: std.ArrayList(*FocusHandlers) = .empty,
     current: ?*FocusHandlers = null,
+    reveal_pending: bool = false,
+    active_modal: ?*FocusHandlers = null,
+    pending_restore: ?*FocusHandlers = null,
+    requested_focus: OwnedId = .{},
+    requested_reveal: OwnedId = .{},
+    reveal_requested: bool = false,
+    tooltip: ?*@import("widgets/tooltip.zig").Tooltip = null,
+    popup_anchor: ?@import("geometry.zig").PhysicalRect = null,
     /// Widgets that see the keys nothing else used. Collected by the same tree walk
     /// that fills `order`, and consulted last.
     listeners: std.ArrayList(*FocusHandlers) = .empty,
@@ -713,6 +802,8 @@ pub const FocusManager = struct {
     pub fn deinit(self: *FocusManager, gpa: std.mem.Allocator) void {
         self.order.deinit(gpa);
         self.listeners.deinit(gpa);
+        self.requested_focus.deinit(gpa);
+        self.requested_reveal.deinit(gpa);
         self.* = undefined;
     }
 
@@ -724,6 +815,22 @@ pub const FocusManager = struct {
         self.order.clearRetainingCapacity();
         self.listeners.clearRetainingCapacity();
         try walk(gpa, root, &self.order, &self.listeners, null);
+        var modal: ?*FocusHandlers = null;
+        for (self.order.items) |handler| {
+            if (handler.modal) modal = handler;
+        }
+        if (modal != self.active_modal) {
+            if (self.active_modal) |previous| {
+                if (!previous.modal or self.indexOf(previous) == null) {
+                    self.pending_restore = previous.modal_return;
+                    previous.modal_return = null;
+                }
+            }
+            if (modal) |opened| {
+                if (opened.modal_return == null and self.pending_restore == null) opened.modal_return = self.current;
+            }
+            self.active_modal = modal;
+        }
         // The focused node may have been removed from the tree, or turned itself
         // unavailable, by the rebuild that preceded this. Either way it is gone from
         // `order` now. The render object is still alive here (an unmount instead goes
@@ -736,14 +843,23 @@ pub const FocusManager = struct {
             for (self.order.items) |h| {
                 if (h == c) still_there = true;
             }
-            if (!still_there) self.setCurrent(null);
+            if (!still_there or (!c.sequential and !c.programmatic) or !self.inActiveModal(c)) self.setCurrent(null);
+        }
+        if (self.pending_restore) |restore| {
+            self.pending_restore = null;
+            _ = self.focusNode(restore);
         }
         for (self.order.items) |h| {
-            if (!h.autofocus_pending) continue;
+            if (!h.autofocus_pending or !h.sequential or !self.inActiveModal(h)) continue;
             h.autofocus_pending = false;
             self.setCurrent(h);
             break;
         }
+        if (self.requested_focus.text) |id| {
+            _ = self.focusById(id);
+            self.requested_focus.deinit(gpa);
+        }
+        if (modal != null and self.current == null) self.focusNext();
     }
 
     /// `enclosing` is the nearest focusable ancestor found so far. Only a node that
@@ -757,11 +873,13 @@ pub const FocusManager = struct {
         listeners: *std.ArrayList(*FocusHandlers),
         enclosing: ?*FocusHandlers,
     ) !void {
-        var inner = enclosing;
+        if (el.inert) return;
+        var inner = if (el.detached_focus) null else enclosing;
         if (el.render_object) |ro| {
             if (ro.focus) |h| {
                 if (isAvailable(h)) {
                     h.parent = enclosing;
+                    h.element = el;
                     try out.append(gpa, h);
                     inner = h;
                 }
@@ -787,11 +905,103 @@ pub const FocusManager = struct {
     fn move(self: *FocusManager, step: i32) void {
         if (self.order.items.len == 0) return;
         const count: i32 = @intCast(self.order.items.len);
-        const from: i32 = if (self.current) |c| self.indexOf(c) orelse -1 else if (step > 0) -1 else 0;
-        // The modulo of a negative value is negative in Zig, so the count is added
-        // before the wrap.
-        const next_index = @mod(from + step + count, count);
-        self.setCurrent(self.order.items[@intCast(next_index)]);
+        const boundary: i32 = if (step > 0) -1 else 0;
+        var index = if (self.current) |c| self.indexOf(c) orelse boundary else boundary;
+        const current_group = if (self.current) |c| self.tabGroup(c) else null;
+        for (0..@intCast(count)) |_| {
+            index = @mod(index + step, count);
+            const candidate = self.order.items[@intCast(index)];
+            if (!candidate.sequential or candidate == self.active_modal or !self.inActiveModal(candidate)) continue;
+            if (self.tabGroup(candidate)) |group| {
+                if (group == current_group) continue;
+                self.setCurrent(self.tabEntry(group));
+            } else self.setCurrent(candidate);
+            return;
+        }
+        if (self.current == null) if (self.active_modal) |modal| self.setCurrent(modal);
+    }
+
+    fn tabGroup(self: *const FocusManager, handler: *FocusHandlers) ?*FocusHandlers {
+        var group: ?*FocusHandlers = null;
+        var cursor: ?*FocusHandlers = handler;
+        while (cursor) |ancestor| : (cursor = ancestor.parent) {
+            if (ancestor.tab_group) group = ancestor;
+            if (ancestor == self.active_modal) break;
+        }
+        return group;
+    }
+
+    fn tabEntry(self: *FocusManager, group: *FocusHandlers) *FocusHandlers {
+        const first = @as(usize, @intCast(self.indexOf(group).?)) + 1;
+        if (group.tab_entry_id) |preferred| if (preferred(group.ctx)) |id| {
+            for (self.order.items[first..]) |candidate| {
+                if (!isWithin(candidate, group)) break;
+                if (candidate.sequential and self.inActiveModal(candidate) and
+                    std.mem.eql(u8, candidate.id orelse continue, id)) return candidate;
+            }
+        };
+        if (group.tab_last) |last| {
+            if (self.indexOf(last) != null and last.sequential and isWithin(last, group) and self.inActiveModal(last)) return last;
+        }
+        for (self.order.items[first..]) |candidate| {
+            if (!isWithin(candidate, group)) break;
+            if (candidate.sequential and candidate != self.active_modal and self.inActiveModal(candidate)) return candidate;
+        }
+        return group;
+    }
+
+    fn inActiveModal(self: *const FocusManager, handler: *FocusHandlers) bool {
+        const modal = self.active_modal orelse return true;
+        return isWithin(handler, modal);
+    }
+
+    fn isWithin(handler: *FocusHandlers, scope: *FocusHandlers) bool {
+        var cursor: ?*FocusHandlers = handler;
+        while (cursor) |current| : (cursor = current.parent) {
+            if (current == scope) return true;
+        }
+        return false;
+    }
+
+    fn moveWithin(self: *FocusManager, scope: *FocusHandlers, current: *FocusHandlers, ev: input.KeyEvent) bool {
+        const axis = scope.arrow_navigation orelse return false;
+        if (!ev.mods.none()) return false;
+        const step: i32 = switch (ev.keysym) {
+            .up => if (axis != .horizontal) -1 else return false,
+            .down => if (axis != .horizontal) 1 else return false,
+            .left => if (axis != .vertical) -1 else return false,
+            .right => if (axis != .vertical) 1 else return false,
+            else => return false,
+        };
+        var index = (self.indexOf(current) orelse return false) + step;
+        while (index >= 0 and index < self.order.items.len) : (index += step) {
+            const candidate = self.order.items[@intCast(index)];
+            if (candidate == scope or !isWithin(candidate, scope)) break;
+            if (!candidate.sequential or !self.inActiveModal(candidate)) continue;
+            self.setCurrent(candidate);
+            return true;
+        }
+        // At a scope edge, leave its focused descendant visible. A viewport
+        // with focus of its own can still scroll when it has no next control.
+        return current != scope;
+    }
+
+    /// Whether a control can receive interaction under the current modal.
+    pub fn allowsInteraction(self: *const FocusManager, handler: ?*FocusHandlers) bool {
+        if (self.active_modal == null) return true;
+        return self.inActiveModal(handler orelse return false);
+    }
+
+    /// Focus the first or last available child in the active traversal scope.
+    pub fn focusEdge(self: *FocusManager, last: bool) void {
+        var index: usize = 0;
+        while (index < self.order.items.len) : (index += 1) {
+            const candidate = self.order.items[if (last) self.order.items.len - 1 - index else index];
+            if (!candidate.sequential or candidate == self.active_modal or !self.inActiveModal(candidate)) continue;
+            self.setCurrent(candidate);
+            return;
+        }
+        if (self.active_modal) |modal| self.setCurrent(modal);
     }
 
     fn indexOf(self: *FocusManager, h: *FocusHandlers) ?i32 {
@@ -807,9 +1017,128 @@ pub const FocusManager = struct {
             if (old.on_focus_change) |f| f(old.ctx, false);
         }
         self.current = h;
+        self.reveal_pending = h != null;
         if (h) |new| {
+            var cursor = new.parent;
+            while (cursor) |ancestor| : (cursor = ancestor.parent) {
+                if (ancestor.tab_group) ancestor.tab_last = new;
+            }
             if (new.on_focus_change) |f| f(new.ctx, true);
         }
+    }
+
+    /// Paint once to settle absolute widget positions. A focus change can
+    /// then scroll its ancestors, in which case the submitted frame is
+    /// repainted with the new offsets.
+    pub fn paint(self: *FocusManager, root: *RenderObject, canvas: *@import("canvas.zig").Canvas) !void {
+        return self.paintWithPopup(root, canvas, null);
+    }
+
+    pub fn paintWithPopup(self: *FocusManager, root: *RenderObject, canvas: *@import("canvas.zig").Canvas, popup: ?@import("BuildOwner.zig").Popup) !void {
+        canvas.tooltip = null;
+        try root.paint(canvas, .zero);
+        if (popup) |layer| {
+            canvas.tooltip = null;
+            if (layer.anchor_id) |id| {
+                const placement = @import("widgets/anchored_panel.zig");
+                const panel = layer.element.renderObject() orelse return;
+                const margin = placement.margins(root.size, layer.scale);
+                const size = panel.layout(.{
+                    .max_width = root.size.width - 2 * margin.x,
+                    .max_height = root.size.height - 2 * margin.y,
+                    .scale = layer.scale,
+                });
+                const anchor = self.boundsById(id);
+                const origin = placement.position(.fromOriginSize(.zero, root.size), anchor, size, layer.scale);
+                if (!std.meta.eql(self.popup_anchor, anchor)) {
+                    self.popup_anchor = anchor;
+                    layer.element.owner.repaint = true;
+                }
+                const start = canvas.list.primitives.items.len;
+                try panel.paint(canvas, origin);
+                if (self.revealFocused()) {
+                    canvas.list.primitives.shrinkRetainingCapacity(start);
+                    canvas.tooltip = null;
+                    try panel.paint(canvas, origin);
+                }
+                return self.paintTooltip(canvas, root.size);
+            }
+            self.reveal_pending = false;
+            const panel = layer.element.renderObject() orelse return;
+            const size = panel.layout(.{ .max_width = root.size.width, .max_height = root.size.height, .scale = layer.scale });
+            const y = if (layer.position.y + size.height <= root.size.height) layer.position.y else layer.position.y - size.height;
+            try panel.paint(canvas, .{
+                .x = std.math.clamp(layer.position.x, 0, @max(0, root.size.width - size.width)),
+                .y = std.math.clamp(y, 0, @max(0, root.size.height - size.height)),
+            });
+            return self.paintTooltip(canvas, root.size);
+        }
+        self.popup_anchor = null;
+        if (self.revealFocused()) {
+            canvas.clear();
+            try root.paint(canvas, .zero);
+        }
+        return self.paintTooltip(canvas, root.size);
+    }
+
+    fn paintTooltip(self: *FocusManager, canvas: *@import("canvas.zig").Canvas, size: @import("geometry.zig").PhysicalSize) !void {
+        const request = canvas.tooltip;
+        if (self.tooltip) |previous| {
+            if (request == null or previous != request.?.tooltip) previous.pointerMoved(null);
+        }
+        self.tooltip = if (request) |value| value.tooltip else null;
+        if (request) |value| try value.tooltip.paint(canvas, size, value.anchor);
+    }
+
+    fn revealFocused(self: *FocusManager) bool {
+        var changed = false;
+        if (self.reveal_pending) {
+            self.reveal_pending = false;
+            if (self.current) |focused| changed = revealNode(focused);
+        }
+        if (self.reveal_requested) {
+            self.reveal_requested = false;
+            const id = self.requested_reveal.text.?;
+            for (self.order.items) |handler| {
+                if (self.inActiveModal(handler) and std.mem.eql(u8, handler.id orelse continue, id)) {
+                    changed = revealNode(handler) or changed;
+                    break;
+                }
+            }
+        }
+        return changed;
+    }
+
+    fn revealNode(focused: *FocusHandlers) bool {
+        const node = focused.node orelse return false;
+        var rect = @import("geometry.zig").PhysicalRect.fromOriginSize(node.origin, node.size);
+        var changed = false;
+        var ancestor = focused.parent;
+        while (ancestor) |handler| : (ancestor = handler.parent) {
+            const reveal = handler.reveal_child orelse continue;
+            const scroll = handler.node orelse continue;
+            const offset = scroll.scroll_offset orelse continue;
+            changed = reveal(handler.ctx, .{
+                .x = rect.x - scroll.origin.x,
+                .y = rect.y - scroll.origin.y,
+                .width = rect.width,
+                .height = rect.height,
+            }) or changed;
+
+            // The next viewport sees the visible part of this child after
+            // accounting for the inner scroll. Do not ask the outer view to
+            // reveal portions the inner viewport still clips.
+            rect.x -= offset.x;
+            rect.y -= offset.y;
+            const right = @min(rect.x + rect.width, scroll.origin.x + scroll.size.width);
+            const bottom = @min(rect.y + rect.height, scroll.origin.y + scroll.size.height);
+            rect.x = @max(rect.x, scroll.origin.x);
+            rect.y = @max(rect.y, scroll.origin.y);
+            rect.width = right - rect.x;
+            rect.height = bottom - rect.y;
+            if (rect.width <= 0 or rect.height <= 0) break;
+        }
+        return changed;
     }
 
     pub fn clear(self: *FocusManager) void {
@@ -822,9 +1151,20 @@ pub const FocusManager = struct {
     /// to name a target, so this is what a click on a text field and a "focus the
     /// search box" command both go through.
     pub fn focusNode(self: *FocusManager, h: *FocusHandlers) bool {
-        if (self.indexOf(h) == null) return false;
+        if ((!h.sequential and !h.programmatic) or self.indexOf(h) == null or !self.inActiveModal(h)) return false;
         self.setCurrent(h);
         return true;
+    }
+
+    /// Focus a destination after the next rebuild, including after a route change.
+    pub fn requestFocusById(self: *FocusManager, gpa: std.mem.Allocator, id: []const u8) !void {
+        try self.requested_focus.set(gpa, id);
+    }
+
+    /// Scroll a node into view on the next paint while leaving focus where it is.
+    pub fn requestRevealById(self: *FocusManager, gpa: std.mem.Allocator, id: []const u8) !void {
+        try self.requested_reveal.set(gpa, id);
+        self.reveal_requested = true;
     }
 
     /// Move the focus to the node that carries `id`. Returns false when no available
@@ -835,10 +1175,39 @@ pub const FocusManager = struct {
     pub fn focusById(self: *FocusManager, id: []const u8) bool {
         for (self.order.items) |h| {
             const have = h.id orelse continue;
-            if (std.mem.eql(u8, have, id)) {
-                self.setCurrent(h);
-                return true;
+            if (std.mem.eql(u8, have, id) and self.focusNode(h)) return true;
+        }
+        return false;
+    }
+
+    /// Bounds in view coordinates, including the displacement of enclosing scroll views.
+    pub fn boundsById(self: *const FocusManager, id: []const u8) ?@import("geometry.zig").PhysicalRect {
+        for (self.order.items) |handler| {
+            if (!std.mem.eql(u8, handler.id orelse continue, id)) continue;
+            const node = handler.node orelse continue;
+            var origin = node.origin;
+            var ancestor = handler.parent;
+            while (ancestor) |parent| : (ancestor = parent.parent) {
+                const scroll = parent.node orelse continue;
+                const offset = scroll.scroll_offset orelse continue;
+                origin.x -= offset.x;
+                origin.y -= offset.y;
             }
+            return .fromOriginSize(origin, node.size);
+        }
+        return null;
+    }
+
+    /// Restore focus to an explicit target when removing the current content.
+    /// If the content owns an active modal, restore when that modal detaches.
+    pub fn restoreById(self: *FocusManager, id: []const u8) bool {
+        for (self.order.items) |handler| {
+            const name = handler.id orelse continue;
+            if (!std.mem.eql(u8, name, id) or (!handler.sequential and !handler.programmatic)) continue;
+            if (self.focusNode(handler)) return true;
+            const modal = self.active_modal orelse return false;
+            modal.modal_return = handler;
+            return true;
         }
         return false;
     }
@@ -881,8 +1250,9 @@ pub const FocusManager = struct {
         var next = c.parent;
         var hops: usize = 0;
         while (next) |anc| : (next = anc.parent) {
-            if (hops >= self.order.items.len) return false;
+            if (hops >= self.order.items.len or !self.inActiveModal(anc)) return false;
             hops += 1;
+            if (self.moveWithin(anc, c, ev)) return true;
             if (anc.on_key) |f| {
                 if (f(anc.ctx, ev)) return true;
             }
@@ -911,10 +1281,31 @@ pub const FocusManager = struct {
     /// Returns true when the key was used.
     pub fn dispatch(self: *FocusManager, ev: input.KeyEvent) bool {
         // A repeat moves focus, because holding Tab should keep moving. A release
-        // must not, or every Tab would move twice.
-        if (ev.action == .release) return false;
+        // must not, or every Tab would move twice. Only the listeners see it.
+        if (ev.action == .release) {
+            for (self.listeners.items) |l| {
+                if (l.on_key_release) |f| f(l.ctx, ev);
+            }
+            return false;
+        }
+        if (ev.keysym == .escape) {
+            if (self.tooltip) |tooltip| if (tooltip.dismiss()) return true;
+        }
+
+        if (self.active_modal) |modal| switch (ev.keysym) {
+            .tab => {
+                if (ev.mods.shift) self.focusPrev() else self.focusNext();
+                return true;
+            },
+            .escape => {
+                if (modal.on_key) |handle| _ = handle(modal.ctx, ev);
+                return true;
+            },
+            else => {},
+        };
 
         if (self.current) |c| {
+            if (self.moveWithin(c, c, ev)) return true;
             if (c.on_key) |f| {
                 if (f(c.ctx, ev)) return true;
             }
@@ -938,6 +1329,7 @@ pub const FocusManager = struct {
         }
 
         if (self.bubble(ev)) return true;
+        if (self.active_modal != null) return false;
 
         // Last: the shortcut listeners, in tree order. The first one that uses the
         // key ends the walk.
@@ -955,7 +1347,15 @@ pub const FocusManager = struct {
     /// in one of `order` and `listeners`, but both are checked so the caller does not
     /// need to know which kind of handler it is freeing.
     pub fn forget(self: *FocusManager, h: *FocusHandlers) void {
-        if (self.current == h) self.current = null;
+        if (self.current == h) {
+            self.current = null;
+            self.reveal_pending = false;
+        }
+        if (self.pending_restore == h) self.pending_restore = h.modal_return;
+        if (self.active_modal == h) {
+            self.active_modal = null;
+            self.pending_restore = h.modal_return;
+        }
         removeAll(&self.order, h);
         removeAll(&self.listeners, h);
         // A child of `h` outlives it whenever a subtree is rebuilt from the middle,
@@ -963,6 +1363,8 @@ pub const FocusManager = struct {
         // would bubble from the surviving child into the freed ancestor.
         for (self.order.items) |item| {
             if (item.parent == h) item.parent = null;
+            if (item.modal_return == h) item.modal_return = h.modal_return;
+            if (item.tab_last == h) item.tab_last = null;
         }
     }
 

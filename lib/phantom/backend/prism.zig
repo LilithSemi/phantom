@@ -16,6 +16,12 @@ const fs_src = @embedFile("../shaders/rrect.frag.glsl");
 const text_vs_src = @embedFile("../shaders/text.vert.glsl");
 const text_fs_src = @embedFile("../shaders/text.frag.glsl");
 const image_fs_src = @embedFile("../shaders/image.frag.glsl");
+const blur_vs_src = @embedFile("../shaders/blur.vert.glsl");
+const blur_fs_src = @embedFile("../shaders/blur.frag.glsl");
+const FaultSink = @import("../FaultSink.zig");
+
+/// The taps on each side of a blur pass. A wider blur spaces them out.
+const blur_taps: f32 = 7;
 
 /// tan(12 degrees): how far an italic glyph leans for each pixel above the baseline.
 const italic_slant: f32 = 0.2126;
@@ -33,6 +39,12 @@ const Vtx = extern struct {
     cg: f32,
     cb: f32,
     ca: f32,
+    // Corner radii. The software driver takes 16 scalar inputs at most and
+    // this vertex has 16, so a gradient goes in the vertex colors.
+    tl: f32,
+    tr: f32,
+    br: f32,
+    bl: f32,
 };
 
 /// Text vertex: clip-space position, atlas UV, and per-glyph color.
@@ -60,7 +72,41 @@ fn attrOffset(name: []const u8) u32 {
     if (std.mem.eql(u8, name, "aPos")) return 0;
     if (std.mem.eql(u8, name, "aLocal")) return 8;
     if (std.mem.eql(u8, name, "aParams")) return 16;
+    if (std.mem.eql(u8, name, "aCorners")) return 48;
     return 32; // aColor
+}
+
+/// Blur vertex. It has its own pipeline because the rect vertex is at the
+/// 16 scalar input limit of the software driver. This one is at it too.
+const BVtx = extern struct {
+    x: f32,
+    y: f32,
+    u: f32,
+    v: f32,
+    lx: f32,
+    ly: f32,
+    // Half size of the mask, the sigma in taps and the taps on each side.
+    hx: f32,
+    hy: f32,
+    sigma: f32,
+    taps: f32,
+    // UV step of one tap.
+    su: f32,
+    sv: f32,
+    // Mask corner radii.
+    tl: f32,
+    tr: f32,
+    br: f32,
+    bl: f32,
+};
+
+fn blurAttrOffset(name: []const u8) u32 {
+    if (std.mem.eql(u8, name, "aPos")) return @offsetOf(BVtx, "x");
+    if (std.mem.eql(u8, name, "aUV")) return @offsetOf(BVtx, "u");
+    if (std.mem.eql(u8, name, "aLocal")) return @offsetOf(BVtx, "lx");
+    if (std.mem.eql(u8, name, "aBox")) return @offsetOf(BVtx, "hx");
+    if (std.mem.eql(u8, name, "aStep")) return @offsetOf(BVtx, "su");
+    return @offsetOf(BVtx, "tl"); // aCorners
 }
 
 fn textAttrOffset(name: []const u8) u32 {
@@ -178,10 +224,118 @@ const Batcher = struct {
     /// Set the scissor for later draws. Closes the open run so draws already
     /// recorded keep the scissor they were built under.
     fn setScissor(self: *Batcher, rect: ?hal.ScissorRect) Error!void {
+        if (std.meta.eql(self.scissor, rect)) return;
         try self.flush();
         self.scissor = rect;
     }
+
+    /// Forget the submitted geometry. The scissor stays for later draws.
+    fn reset(self: *Batcher) void {
+        std.debug.assert(self.open == null);
+        self.verts.clearRetainingCapacity();
+        self.tverts.clearRetainingCapacity();
+        self.draws.clearRetainingCapacity();
+    }
+
+    fn clipGeometry(self: *Batcher, viewport: geom.PhysicalSize, flip_y: bool) !void {
+        for (self.draws.items) |draw| {
+            if (draw.scissor != null) break;
+        } else return;
+
+        var rects: std.ArrayList(Vtx) = .empty;
+        errdefer rects.deinit(self.gpa);
+        var textured: std.ArrayList(TVtx) = .empty;
+        errdefer textured.deinit(self.gpa);
+        for (self.draws.items) |*draw| {
+            const start = draw.start;
+            const end = start + draw.count;
+            switch (draw.kind) {
+                .rect => {
+                    draw.start = @intCast(rects.items.len);
+                    try appendClipped(Vtx, self.gpa, &rects, self.verts.items[start..end], draw.scissor, viewport, flip_y);
+                    draw.count = @as(u32, @intCast(rects.items.len)) - draw.start;
+                },
+                .text, .image => {
+                    draw.start = @intCast(textured.items.len);
+                    try appendClipped(TVtx, self.gpa, &textured, self.tverts.items[start..end], draw.scissor, viewport, flip_y);
+                    draw.count = @as(u32, @intCast(textured.items.len)) - draw.start;
+                },
+            }
+        }
+        self.verts.deinit(self.gpa);
+        self.tverts.deinit(self.gpa);
+        self.verts = rects;
+        self.tverts = textured;
+    }
 };
+
+/// Clip in the same coordinate space as the submitted vertices so clipping
+/// stays consistent on devices with different scissor and framebuffer origins.
+/// Interpolating the attributes preserves glyph UVs and rounded rectangle
+/// coordinates along the newly cut edges.
+fn appendClipped(comptime Vertex: type, gpa: std.mem.Allocator, out: *std.ArrayList(Vertex), vertices: []const Vertex, scissor: ?hal.ScissorRect, viewport: geom.PhysicalSize, flip_y: bool) !void {
+    const rect = scissor orelse return out.appendSlice(gpa, vertices);
+    if (rect.width == 0 or rect.height == 0) return;
+    const x: f32 = @floatFromInt(rect.x);
+    const y: f32 = @floatFromInt(rect.y);
+    const start = toClip(x, y, viewport, flip_y);
+    const end = toClip(x + @as(f32, @floatFromInt(rect.width)), y + @as(f32, @floatFromInt(rect.height)), viewport, flip_y);
+    const bounds = [4]f32{ start[0], end[0], @min(start[1], end[1]), @max(start[1], end[1]) };
+    var offset: usize = 0;
+    while (offset < vertices.len) : (offset += 3) {
+        const triangle = vertices[offset..][0..3];
+        const min_x = @min(triangle[0].x, triangle[1].x, triangle[2].x);
+        const max_x = @max(triangle[0].x, triangle[1].x, triangle[2].x);
+        const min_y = @min(triangle[0].y, triangle[1].y, triangle[2].y);
+        const max_y = @max(triangle[0].y, triangle[1].y, triangle[2].y);
+        if (max_x <= bounds[0] or min_x >= bounds[1] or max_y <= bounds[2] or min_y >= bounds[3]) continue;
+        if (min_x >= bounds[0] and max_x <= bounds[1] and min_y >= bounds[2] and max_y <= bounds[3]) {
+            try out.appendSlice(gpa, triangle);
+            continue;
+        }
+
+        // A triangle clipped by four planes can have at most seven vertices.
+        var buffers: [2][8]Vertex = undefined;
+        @memcpy(buffers[0][0..3], triangle);
+        var count: usize = 3;
+        for (bounds, 0..) |edge, side| {
+            if (count < 3) break;
+            const input = buffers[side % 2][0..count];
+            const output = &buffers[(side + 1) % 2];
+            count = 0;
+            var previous = input[input.len - 1];
+            var previous_pos = if (side < 2) previous.x else previous.y;
+            var previous_inside = if (side % 2 == 0) previous_pos >= edge else previous_pos <= edge;
+            for (input) |current| {
+                const pos = if (side < 2) current.x else current.y;
+                const inside = if (side % 2 == 0) pos >= edge else pos <= edge;
+                if (inside != previous_inside) {
+                    const t = (edge - previous_pos) / (pos - previous_pos);
+                    var point: Vertex = undefined;
+                    inline for (@typeInfo(Vertex).@"struct".field_names) |name| {
+                        const a = @field(previous, name);
+                        @field(point, name) = a + t * (@field(current, name) - a);
+                    }
+                    if (side < 2) point.x = edge else point.y = edge;
+                    output[count] = point;
+                    count += 1;
+                }
+                if (inside) {
+                    output[count] = current;
+                    count += 1;
+                }
+                previous = current;
+                previous_pos = pos;
+                previous_inside = inside;
+            }
+        }
+        if (count < 3) continue;
+        const polygon = buffers[0][0..count];
+        for (1..count - 1) |index| {
+            try out.appendSlice(gpa, &.{ polygon[0], polygon[index], polygon[index + 1] });
+        }
+    }
+}
 
 /// The scissor for `rect` in framebuffer pixels, with `off` (the open scroll
 /// offset) taken out, exactly as `appendQuad` takes it out of a rect's vertices.
@@ -224,17 +378,64 @@ fn intersectScissor(a: ?hal.ScissorRect, b: hal.ScissorRect) hal.ScissorRect {
 }
 
 fn appendQuad(verts: *std.ArrayList(Vtx), gpa: std.mem.Allocator, r: dl.RRect, vp: geom.PhysicalSize, flip_y: bool, off: geom.PhysicalOffset) !void {
+    // A negative width selects the shadow path in the shader.
+    std.debug.assert(r.stroke_width >= 0);
     const hx = r.rect.width / 2.0;
     const hy = r.rect.height / 2.0;
     const cx = r.rect.x + hx - off.x;
     const cy = r.rect.y + hy - off.y;
     const local = [4][2]f32{ .{ -hx, -hy }, .{ hx, -hy }, .{ hx, hy }, .{ -hx, hy } };
+    const k = r.corners orelse dl.CornerRadii{ .tl = r.radius, .tr = r.radius, .br = r.radius, .bl = r.radius };
+    var colors: [4]geom.Color = @splat(r.color);
+    if (r.stroke_width <= 0) if (r.gradient) |g| {
+        std.debug.assert(g.stops.len == 2);
+        // A linear gradient is linear in position, so the interpolated vertex
+        // colors draw it exactly. CSS angles start at the top and turn
+        // clockwise, and local y points down. The half length puts the far
+        // corners on the end stops, as CSS does.
+        const rad = std.math.degreesToRadians(g.angle);
+        const dx = @sin(rad);
+        const dy = -@cos(rad);
+        const half = @abs(hx * dx) + @abs(hy * dy);
+        for (&colors, local) |*c, l| {
+            const t = if (half > 0) (l[0] * dx + l[1] * dy) / half * 0.5 + 0.5 else 0.5;
+            c.* = geom.Color.mix(g.stops[0].color, g.stops[1].color, std.math.clamp(t, 0, 1));
+        }
+    };
     var v: [4]Vtx = undefined;
     for (0..4) |i| {
         const lx = local[i][0];
         const ly = local[i][1];
         const clip = toClip(cx + lx, cy + ly, vp, flip_y);
-        v[i] = .{ .x = clip[0], .y = clip[1], .lx = lx, .ly = ly, .hx = hx, .hy = hy, .r = r.radius, .sw = r.stroke_width, .cr = r.color.r, .cg = r.color.g, .cb = r.color.b, .ca = r.color.a };
+        const c = colors[i];
+        v[i] = .{ .x = clip[0], .y = clip[1], .lx = lx, .ly = ly, .hx = hx, .hy = hy, .r = r.radius, .sw = r.stroke_width, .cr = c.r, .cg = c.g, .cb = c.b, .ca = c.a, .tl = k.tl, .tr = k.tr, .br = k.br, .bl = k.bl };
+    }
+    const idx = [6]usize{ 0, 1, 2, 0, 2, 3 };
+    for (idx) |i| try verts.append(gpa, v[i]);
+}
+
+/// A shadow goes through the rect pipeline as a quad grown by the blur. Its
+/// stroke width is the negative blur, which selects the soft edge in the shader.
+/// The corners carry the offset, spread and radius of the surface, which the
+/// shader cuts out. This keeps the vertex at the 16 scalar inputs the software
+/// driver accepts.
+fn appendShadowQuad(verts: *std.ArrayList(Vtx), gpa: std.mem.Allocator, s: dl.Shadow, vp: geom.PhysicalSize, flip_y: bool, off: geom.PhysicalOffset) !void {
+    const hx = @max(s.rect.width / 2.0 + s.spread, 0);
+    const hy = @max(s.rect.height / 2.0 + s.spread, 0);
+    const radius = @max(s.radius + s.spread, 0);
+    // A blur of half a pixel keeps a hard shadow on the shadow path with an
+    // anti aliased edge.
+    const blur = @max(s.blur, 0.5);
+    const cx = s.rect.x + s.rect.width / 2.0 + s.offset.x - off.x;
+    const cy = s.rect.y + s.rect.height / 2.0 + s.offset.y - off.y;
+    const ex = hx + blur;
+    const ey = hy + blur;
+    const local = [4][2]f32{ .{ -ex, -ey }, .{ ex, -ey }, .{ ex, ey }, .{ -ex, ey } };
+    const c = s.color;
+    var v: [4]Vtx = undefined;
+    for (&v, local) |*out, l| {
+        const clip = toClip(cx + l[0], cy + l[1], vp, flip_y);
+        out.* = .{ .x = clip[0], .y = clip[1], .lx = l[0], .ly = l[1], .hx = hx, .hy = hy, .r = radius, .sw = -blur, .cr = c.r, .cg = c.g, .cb = c.b, .ca = c.a, .tl = s.offset.x, .tr = s.offset.y, .br = s.spread, .bl = @max(s.radius, 0) };
     }
     const idx = [6]usize{ 0, 1, 2, 0, 2, 3 };
     for (idx) |i| try verts.append(gpa, v[i]);
@@ -257,6 +458,18 @@ pub const PrismBackend = struct {
     image_pipeline: *hal.Pipeline,
     image_sampler_binding: u32,
     image_textures: std.AutoHashMapUnmanaged(usize, *hal.Resource) = .empty,
+    blur_vs: *hal.ShaderModule,
+    blur_fs: *hal.ShaderModule,
+    /// Writes a horizontal pass into a texture without blending.
+    blur_pass_pipeline: *hal.Pipeline,
+    /// Blends the vertical pass onto the target.
+    blur_pipeline: *hal.Pipeline,
+    blur_sampler_binding: u32,
+    /// Blur behind a `backdrop_blur`. When false, or after the target could
+    /// not be read back, only its tint is drawn.
+    blur: bool = true,
+    /// Gets `blur_unsupported` once when the target cannot be read back.
+    sink: ?*FaultSink = null,
     /// Flip Y in the clip-space transform. A GL framebuffer is bottom-left origin,
     /// the same `glReadPixels` convention whether it is on screen or an offscreen
     /// image target: there is no origin difference between the two to key off of.
@@ -366,6 +579,43 @@ pub const PrismBackend = struct {
 
         const image_sampler_binding: u32 = if (image_cfs.samplers.len > 0) image_cfs.samplers[0].binding else 2;
 
+        var blur_cvs = try prism.glsl.compileForStageWithLayout(gpa, blur_vs_src, .vertex);
+        defer blur_cvs.deinit(gpa);
+        var blur_cfs = try prism.glsl.compileForStageWithLayout(gpa, blur_fs_src, .fragment);
+        defer blur_cfs.deinit(gpa);
+        const blur_vs = try device.createShaderModule(.{ .stage = .vertex, .code = blur_cvs.spirv });
+        errdefer device.destroyShaderModule(blur_vs);
+        const blur_fs = try device.createShaderModule(.{ .stage = .fragment, .code = blur_cfs.spirv });
+        errdefer device.destroyShaderModule(blur_fs);
+        var blur_attrs: [8]hal.VertexAttribute = undefined;
+        std.debug.assert(blur_cvs.attributes.len <= blur_attrs.len);
+        for (blur_cvs.attributes, 0..) |a, i| {
+            blur_attrs[i] = .{ .location = a.location, .format = attrFormat(a.components), .offset = blurAttrOffset(a.name) };
+        }
+        const blur_layout: hal.VertexLayout = .{ .stride = @sizeOf(BVtx), .attributes = blur_attrs[0..blur_cvs.attributes.len] };
+        const blur_pass_pipeline = try device.createPipeline(.{
+            .vertex = blur_vs,
+            .fragment = blur_fs,
+            .vertex_layout = blur_layout,
+            .color_format = .rgba8_unorm,
+        });
+        errdefer device.destroyPipeline(blur_pass_pipeline);
+        const blur_pipeline = try device.createPipeline(.{
+            .vertex = blur_vs,
+            .fragment = blur_fs,
+            .vertex_layout = blur_layout,
+            .color_format = .rgba8_unorm,
+            .blend = .{
+                .enable = true,
+                .src_color = .src_alpha,
+                .dst_color = .one_minus_src_alpha,
+                .src_alpha = .one,
+                .dst_alpha = .one_minus_src_alpha,
+            },
+        });
+        errdefer device.destroyPipeline(blur_pipeline);
+        const blur_sampler_binding: u32 = if (blur_cfs.samplers.len > 0) blur_cfs.samplers[0].binding else 2;
+
         var atlas = try GlyphAtlas.init(device, gpa);
         errdefer atlas.deinit(gpa);
 
@@ -383,6 +633,11 @@ pub const PrismBackend = struct {
             .image_fs = image_fs,
             .image_pipeline = image_pipeline,
             .image_sampler_binding = image_sampler_binding,
+            .blur_vs = blur_vs,
+            .blur_fs = blur_fs,
+            .blur_pass_pipeline = blur_pass_pipeline,
+            .blur_pipeline = blur_pipeline,
+            .blur_sampler_binding = blur_sampler_binding,
         };
     }
 
@@ -393,6 +648,10 @@ pub const PrismBackend = struct {
             self.device.destroyResource(tex.*);
         }
         self.image_textures.deinit(self.gpa);
+        self.device.destroyPipeline(self.blur_pipeline);
+        self.device.destroyPipeline(self.blur_pass_pipeline);
+        self.device.destroyShaderModule(self.blur_fs);
+        self.device.destroyShaderModule(self.blur_vs);
         self.device.destroyPipeline(self.image_pipeline);
         self.device.destroyShaderModule(self.image_fs);
         self.atlas.deinit(self.gpa);
@@ -405,6 +664,8 @@ pub const PrismBackend = struct {
     }
 
     fn ensureImageTexture(self: *PrismBackend, img: *image_mod.Image) !?*hal.Resource {
+        const key = img.cache_id;
+        if (self.image_textures.get(key)) |t| return t;
         // Decode on demand. On corrupt or unsupported format we soft-skip (return null)
         // rather than propagating an error: a missing image should never crash the frame.
         // PrismBackend has no FaultSink reference in v1, so we skip silently here.
@@ -412,8 +673,6 @@ pub const PrismBackend = struct {
             return null;
         };
         const rgba = img.rgba orelse return null;
-        const key = img.cache_id;
-        if (self.image_textures.get(key)) |t| return t;
         const tex = try self.device.createResource(.{ .image = .{ .width = img.width, .height = img.height, .format = .rgba8_unorm, .usage = .{ .sampled = true } } });
         errdefer self.device.destroyResource(tex);
         const dst = try self.device.mapResource(tex);
@@ -495,44 +754,59 @@ pub const PrismBackend = struct {
     pub fn render(self: *PrismBackend, ctx: prism.Context, target: *hal.Resource, viewport: geom.PhysicalSize, list: dl.DisplayList, bg: geom.Color) !void {
         var batch = Batcher{ .gpa = self.gpa };
         defer batch.deinit();
+        // The first submit clears the target. A blur submits the draws before it.
+        var clear: ?geom.Color = bg;
 
         var cur_off = geom.PhysicalOffset.zero;
-        // The scissor each open clip inherited, so a pop restores exactly what
-        // was in force before its push rather than clearing the scissor outright.
-        var clip_stack: std.ArrayList(?hal.ScissorRect) = .empty;
-        defer clip_stack.deinit(self.gpa);
+        const Region = struct {
+            scissor: ?hal.ScissorRect,
+            offset: geom.PhysicalOffset,
+        };
+        var regions: std.ArrayList(Region) = .empty;
+        defer regions.deinit(self.gpa);
         for (list.primitives.items) |p| switch (p) {
             .push_clip => |cr| {
-                try clip_stack.append(self.gpa, batch.scissor);
+                try regions.append(self.gpa, .{ .scissor = batch.scissor, .offset = cur_off });
                 // The radius is dropped: a rounded scissor needs a clip term in
                 // every fragment shader, and this pass has none. The bounding
                 // rectangle still cuts a child at the boundary.
                 try batch.setScissor(intersectScissor(batch.scissor, scissorFor(cr.rect, cur_off, viewport)));
             },
-            .pop_clip => {
-                // A pop with no push is a malformed display list, a runtime fault
-                // and not a programmer error, so it falls back to no scissor.
-                try batch.setScissor(clip_stack.pop() orelse null);
-            },
             .push_scroll => |sr| {
-                // A region that covers the whole framebuffer clips nothing, so skip the
-                // scissor for it (the framebuffer already bounds the draw). This both is
-                // a no-op-scissor optimization AND keeps a full-window ScrollView (the
-                // common case) off the driver's scissor path entirely. Only a partial
-                // region (smaller than the framebuffer) gets a real scissor rect.
-                const full = sr.viewport.x <= 0 and sr.viewport.y <= 0 and
-                    sr.viewport.x + sr.viewport.width >= viewport.width and
-                    sr.viewport.y + sr.viewport.height >= viewport.height;
-                try batch.setScissor(if (full) null else scissorFor(sr.viewport, .zero, viewport));
-                cur_off = sr.offset;
+                try regions.append(self.gpa, .{ .scissor = batch.scissor, .offset = cur_off });
+                const rect = scissorFor(sr.viewport, cur_off, viewport);
+                const full = rect.x == 0 and rect.y == 0 and
+                    @as(f32, @floatFromInt(rect.width)) == viewport.width and
+                    @as(f32, @floatFromInt(rect.height)) == viewport.height;
+                if (!full) try batch.setScissor(intersectScissor(batch.scissor, rect));
+                cur_off = cur_off.add(sr.offset);
             },
-            .pop_scroll => {
-                try batch.setScissor(null);
-                cur_off = geom.PhysicalOffset.zero;
+            .pop_scroll, .pop_clip => {
+                const inherited = regions.pop() orelse Region{ .scissor = null, .offset = .zero };
+                try batch.setScissor(inherited.scissor);
+                cur_off = inherited.offset;
             },
             .rrect => |r| {
                 try batch.begin(.rect);
                 try appendQuad(&batch.verts, self.gpa, r, viewport, self.flip_y, cur_off);
+            },
+            .shadow => |s| {
+                try batch.begin(.rect);
+                try appendShadowQuad(&batch.verts, self.gpa, s, viewport, self.flip_y, cur_off);
+            },
+            .backdrop_blur => |b| {
+                if (self.blur and b.sigma > 0) {
+                    try self.submitBatch(ctx, target, viewport, &batch, clear);
+                    clear = null;
+                    if (!try self.drawBlur(ctx, target, viewport, b, cur_off, batch.scissor)) {
+                        self.blur = false;
+                        if (self.sink) |sink| sink.report(.blur_unsupported, "the render target cannot be read back, so a backdrop blur draws only its tint");
+                    }
+                }
+                if (b.tint.a > 0) {
+                    try batch.begin(.rect);
+                    try appendQuad(&batch.verts, self.gpa, .{ .rect = b.rect, .radius = b.radius, .color = b.tint, .corners = b.corners }, viewport, self.flip_y, cur_off);
+                }
             },
             .image => |img_prim| {
                 const img: *image_mod.Image = @ptrCast(@alignCast(img_prim.image));
@@ -698,7 +972,16 @@ pub const PrismBackend = struct {
                 try self.appendCoverageQuad(&batch, entry, ix, iy, ic.color, viewport, 0, 0);
             },
         };
+        try self.submitBatch(ctx, target, viewport, &batch, clear);
+    }
+
+    /// Submit the draws in `batch` and empty it. A `clear` color fills the
+    /// target first.
+    fn submitBatch(self: *PrismBackend, ctx: prism.Context, target: *hal.Resource, viewport: geom.PhysicalSize, batch: *Batcher, clear: ?geom.Color) !void {
         try batch.flush();
+        if (clear == null and batch.draws.items.len == 0) return;
+        defer batch.reset();
+        try batch.clipGeometry(viewport, self.flip_y);
 
         // A fresh vertex buffer per frame, destroyed after submit below. This assumes
         // submit is synchronous (the driver consumes/copies the vertices before returning),
@@ -728,20 +1011,7 @@ pub const PrismBackend = struct {
         const cb = try ctx.beginCommands();
         defer cb.deinit();
         try cb.setRenderTarget(target);
-        try cb.clear(.{ .r = bg.r, .g = bg.g, .b = bg.b, .a = bg.a });
-
-        // Only touch the scissor when SOME draw actually needs a sub-framebuffer clip.
-        // If nothing needs clipping (no regions, or every region covers the whole
-        // framebuffer), no setScissor is issued at all: the per-region -offset is already
-        // baked into the vertices, so non-scroll and full-window-scroll apps stay entirely
-        // off the driver's scissor path.
-        var any_scissor = false;
-        for (batch.draws.items) |d| {
-            if (d.scissor != null) {
-                any_scissor = true;
-                break;
-            }
-        }
+        if (clear) |bg| try cb.clear(.{ .r = bg.r, .g = bg.g, .b = bg.b, .a = bg.a });
 
         // The command stream keeps pipeline, texture and vertex-buffer state between
         // draws, so re-bind only when one of them changes. Two draws split apart purely
@@ -749,14 +1019,8 @@ pub const PrismBackend = struct {
         var bound_pipeline: ?*hal.Pipeline = null;
         var bound_texture: ?*hal.Resource = null;
         var bound_vbuf: ?*hal.Resource = null;
-        var bound_scissor: ?hal.ScissorRect = null;
-        var scissor_bound = false;
         for (batch.draws.items) |d| {
-            if (any_scissor and (!scissor_bound or !std.meta.eql(bound_scissor, d.scissor))) {
-                try cb.setScissor(d.scissor);
-                bound_scissor = d.scissor;
-                scissor_bound = true;
-            }
+            if (d.count == 0) continue;
             const pipeline = switch (d.kind) {
                 .rect => self.pipeline,
                 .text => self.text_pipeline,
@@ -797,8 +1061,105 @@ pub const PrismBackend = struct {
             }
             try cb.draw(d.count, d.start);
         }
-        if (any_scissor) try cb.setScissor(null);
 
+        try ctx.submit(cb);
+    }
+
+    /// Blur the target behind `b` in two passes. The region behind the box,
+    /// grown by the blur reach, is read back into a texture. The horizontal
+    /// pass writes a second texture and the vertical pass blends it onto the
+    /// target inside the rounded box. Returns false when the target cannot be
+    /// read back.
+    fn drawBlur(self: *PrismBackend, ctx: prism.Context, target: *hal.Resource, viewport: geom.PhysicalSize, b: dl.BackdropBlur, off: geom.PhysicalOffset, scissor: ?hal.ScissorRect) !bool {
+        const reach = 3 * b.sigma;
+        const taps = @min(blur_taps, @ceil(reach));
+        const step = @max(1, reach / blur_taps);
+        const x = b.rect.x - off.x;
+        const y = b.rect.y - off.y;
+        const x0 = std.math.clamp(@floor(x - reach), 0, viewport.width);
+        const y0 = std.math.clamp(@floor(y - reach), 0, viewport.height);
+        const x1 = std.math.clamp(@ceil(x + b.rect.width + reach), x0, viewport.width);
+        const y1 = std.math.clamp(@ceil(y + b.rect.height + reach), y0, viewport.height);
+        if (!std.math.isFinite(x0 + x1 + y0 + y1) or x1 - x0 < 1 or y1 - y0 < 1) return true;
+
+        const vw: usize = @intFromFloat(viewport.width);
+        const vh: usize = @intFromFloat(viewport.height);
+        const px = self.device.mapResource(target) catch return false;
+        if (px.len < vw * vh * 4) return false;
+
+        const sx: usize = @intFromFloat(x0);
+        const sy: usize = @intFromFloat(y0);
+        const sw: u32 = @intFromFloat(x1 - x0);
+        const sh: u32 = @intFromFloat(y1 - y0);
+        const src = try self.device.createResource(.{ .image = .{ .width = sw, .height = sh, .format = .rgba8_unorm, .usage = .{ .sampled = true } } });
+        defer self.device.destroyResource(src);
+        const src_px = try self.device.mapResource(src);
+        // Texture row 0 is the top of the region. A target that is not flipped
+        // keeps its top row last.
+        const row_len = @as(usize, sw) * 4;
+        for (0..sh) |j| {
+            const row = if (self.flip_y) sy + j else vh - 1 - (sy + j);
+            @memcpy(src_px[j * row_len ..][0..row_len], px[(row * vw + sx) * 4 ..][0..row_len]);
+        }
+        self.device.flushMappedImage(src);
+        const mid = try self.device.createResource(.{ .image = .{ .width = sw, .height = sh, .format = .rgba8_unorm, .usage = .{ .sampled = true, .render_target = true } } });
+        defer self.device.destroyResource(mid);
+
+        const fw: f32 = @floatFromInt(sw);
+        const fh: f32 = @floatFromInt(sh);
+        const sigma = b.sigma / step;
+        var verts: std.ArrayList(BVtx) = .empty;
+        defer verts.deinit(self.gpa);
+        // The horizontal pass covers all of `mid`. Clip y -1 writes its row 0.
+        const pass = [4]BVtx{
+            .{ .x = -1, .y = -1, .u = 0, .v = 0, .lx = 0, .ly = 0, .hx = 1, .hy = 1, .sigma = sigma, .taps = taps, .su = step / fw, .sv = 0, .tl = 0, .tr = 0, .br = 0, .bl = 0 },
+            .{ .x = 1, .y = -1, .u = 1, .v = 0, .lx = 0, .ly = 0, .hx = 1, .hy = 1, .sigma = sigma, .taps = taps, .su = step / fw, .sv = 0, .tl = 0, .tr = 0, .br = 0, .bl = 0 },
+            .{ .x = 1, .y = 1, .u = 1, .v = 1, .lx = 0, .ly = 0, .hx = 1, .hy = 1, .sigma = sigma, .taps = taps, .su = step / fw, .sv = 0, .tl = 0, .tr = 0, .br = 0, .bl = 0 },
+            .{ .x = -1, .y = 1, .u = 0, .v = 1, .lx = 0, .ly = 0, .hx = 1, .hy = 1, .sigma = sigma, .taps = taps, .su = step / fw, .sv = 0, .tl = 0, .tr = 0, .br = 0, .bl = 0 },
+        };
+        const idx = [6]usize{ 0, 1, 2, 0, 2, 3 };
+        for (idx) |i| try verts.append(self.gpa, pass[i]);
+
+        const hx = b.rect.width / 2;
+        const hy = b.rect.height / 2;
+        const k = b.corners orelse dl.CornerRadii{ .tl = b.radius, .tr = b.radius, .br = b.radius, .bl = b.radius };
+        const local = [4][2]f32{ .{ -hx, -hy }, .{ hx, -hy }, .{ hx, hy }, .{ -hx, hy } };
+        var quad: [6]BVtx = undefined;
+        for (&quad, idx) |*out, i| {
+            const px_x = x + hx + local[i][0];
+            const px_y = y + hy + local[i][1];
+            const clip = toClip(px_x, px_y, viewport, self.flip_y);
+            out.* = .{ .x = clip[0], .y = clip[1], .u = (px_x - x0) / fw, .v = (px_y - y0) / fh, .lx = local[i][0], .ly = local[i][1], .hx = hx, .hy = hy, .sigma = sigma, .taps = taps, .su = 0, .sv = step / fh, .tl = k.tl, .tr = k.tr, .br = k.br, .bl = k.bl };
+        }
+        try appendClipped(BVtx, self.gpa, &verts, &quad, scissor, viewport, self.flip_y);
+        const count: u32 = @intCast(verts.items.len - 6);
+        if (count == 0) return true;
+
+        const bytes = std.mem.sliceAsBytes(verts.items);
+        const vbuf = try self.device.createResource(.{ .buffer = .{ .size = bytes.len, .usage = .{ .vertex = true } } });
+        defer self.device.destroyResource(vbuf);
+        @memcpy(try self.device.mapResource(vbuf), bytes);
+
+        try self.blurPass(ctx, mid, src, self.blur_pass_pipeline, vbuf, 6, 0);
+        try self.blurPass(ctx, target, mid, self.blur_pipeline, vbuf, count, 6);
+        return true;
+    }
+
+    fn blurPass(self: *PrismBackend, ctx: prism.Context, target: *hal.Resource, texture: *hal.Resource, pipeline: *hal.Pipeline, vbuf: *hal.Resource, count: u32, first: u32) !void {
+        const cb = try ctx.beginCommands();
+        defer cb.deinit();
+        try cb.setRenderTarget(target);
+        try cb.bindPipeline(pipeline);
+        try cb.bindTexture(.{
+            .binding = self.blur_sampler_binding,
+            .image = texture,
+            .filter = .linear,
+            .min_filter = .linear,
+            .address_u = .clamp_to_edge,
+            .address_v = .clamp_to_edge,
+        });
+        try cb.bindVertexBuffer(vbuf);
+        try cb.draw(count, first);
         try ctx.submit(cb);
     }
 };
@@ -834,7 +1195,7 @@ pub const builds_here = builtin.target.os.tag != .windows;
 /// return the first driver that merely STARTED, and a compute-only driver starts
 /// perfectly well. This is the narrower question that remains, and it is a real
 /// one, because the two probes ask about different shaders. prism's uses one
-/// attribute; phantom's rounded rect uses four, and a driver has been known to
+/// attribute; phantom's rounded rect uses five, and a driver has been known to
 /// draw the first and silently drop the second (prism's software rasterizer
 /// dropped every shader with more than eight scalar inputs, which is exactly
 /// what phantom's rects have and its text does not).
@@ -1001,6 +1362,61 @@ test "PrismBackend renders a TextRun; glyph pixels appear on the target" {
         if (px[i] > 40) lit += 1;
     }
     try std.testing.expect(lit > 10); // the glyph drew some lit pixels
+}
+
+test "a nested scroll keeps its enclosing clip when it covers the framebuffer" {
+    const gpa = std.testing.allocator;
+    try requireRaster(gpa, std.testing.io);
+    const selected = prism.drivers.createBestDevice(gpa, std.testing.io) orelse return error.NoPrismDevice;
+    defer selected.device.deinit();
+    const device = selected.device;
+    const context = try device.createContext();
+    defer context.deinit();
+    var backend = try PrismBackend.init(device, gpa);
+    defer backend.deinit();
+    var font = try text.Font.load(gpa, text.builtin.neuropol_bytes);
+    defer font.deinit(gpa);
+
+    const side = 64;
+    const viewport = geom.PhysicalSize{ .width = side, .height = side };
+    const target = try device.createResource(.{ .image = .{
+        .width = side,
+        .height = side,
+        .format = .rgba8_unorm,
+        .usage = .{ .render_target = true },
+    } });
+    defer device.destroyResource(target);
+    var list = dl.DisplayList{};
+    defer list.deinit(gpa);
+    try list.append(gpa, .{ .push_clip = .{ .rect = .{ .x = 0, .y = 24, .width = side, .height = 16 } } });
+    try list.append(gpa, .{ .push_scroll = .{
+        .viewport = .{ .x = 0, .y = 0, .width = side, .height = side },
+        .offset = .zero,
+        .content = viewport,
+    } });
+    const glyphs = [_]dl.PositionedGlyph{.{ .cp = 'A', .x = 0, .y = 40 }};
+    try list.append(gpa, .{ .text = .{
+        .glyphs = &glyphs,
+        .text = "A",
+        .font = &font,
+        .size = 48,
+        .color = geom.Color.rgb(1, 1, 1),
+        .origin = .{ .x = 8, .y = 8 },
+    } });
+    try list.append(gpa, .{ .pop_scroll = {} });
+    try list.append(gpa, .{ .pop_clip = {} });
+
+    try backend.render(context, target, viewport, list, geom.Color.rgb(0, 0, 0));
+    const pixels = try device.mapResource(target);
+    var inside: usize = 0;
+    for (0..side) |row| {
+        for (pixels[row * side * 4 ..][0 .. side * 4], 0..) |channel, column| {
+            if (column % 4 != 0 or channel <= 40) continue;
+            try std.testing.expect(row >= 24 and row < 40);
+            inside += 1;
+        }
+    }
+    try std.testing.expect(inside > 10);
 }
 
 fn litEdges(gpa: std.mem.Allocator, italic: bool, underline: bool) !struct { top_left: u32, bottom_left: u32, bottom_row_lit: u32 } {
@@ -1424,4 +1840,110 @@ test "the two spellings of one mark draw the same thing" {
     const small = try renderOneCodepoint(gpa, sel.device, &font, '\u{25B8}');
     defer gpa.free(small);
     try std.testing.expectEqualSlices(u8, large, small);
+}
+
+/// Prints the red channel of one row, so that a failed pixel check shows the row.
+fn printRedRow(px: []const u8, width: usize, row: usize) void {
+    std.debug.print("row {d}:", .{row});
+    for (0..width) |x| std.debug.print(" {d}", .{px[(row * width + x) * 4]});
+    std.debug.print("\n", .{});
+}
+
+/// Renders a black left half and a white right half on a 64 by 32 target, with
+/// a backdrop blur over the middle of the edge, and gives back the pixels.
+fn renderBlurOverEdge(gpa: std.mem.Allocator, dev: prism.Device, backend: *PrismBackend, target: *hal.Resource, tint: geom.Color) ![]u8 {
+    const ctx = try dev.createContext();
+    defer ctx.deinit();
+    var list = dl.DisplayList{};
+    defer list.deinit(gpa);
+    try list.append(gpa, .{ .rrect = .{ .rect = .{ .x = 32, .y = 0, .width = 32, .height = 32 }, .radius = 0, .color = geom.Color.rgb(1, 1, 1) } });
+    try list.append(gpa, .{ .backdrop_blur = .{ .rect = .{ .x = 16, .y = 8, .width = 32, .height = 16 }, .radius = 4, .sigma = 4, .tint = tint } });
+    try backend.render(ctx, target, .{ .width = 64, .height = 32 }, list, geom.Color.rgb(0, 0, 0));
+    return dev.mapResource(target);
+}
+
+test "a backdrop blur smooths a hard edge inside its rect and leaves the outside unchanged" {
+    const gpa = std.testing.allocator;
+    try requireRaster(gpa, std.testing.io);
+    const sel = prism.drivers.createBestDevice(gpa, std.testing.io) orelse return error.NoPrismDevice;
+    defer sel.device.deinit();
+    const dev = sel.device;
+    var backend = try PrismBackend.init(dev, gpa);
+    defer backend.deinit();
+    const target = try dev.createResource(.{ .image = .{ .width = 64, .height = 32, .format = .rgba8_unorm, .usage = .{ .render_target = true } } });
+    defer dev.destroyResource(target);
+
+    const px = try renderBlurOverEdge(gpa, dev, &backend, target, .{ .r = 0, .g = 0, .b = 0, .a = 0 });
+    // Rows read back inverted. Row 16 is in the rect and row 2 is above it.
+    const inside = 31 - 16;
+    errdefer printRedRow(px, 64, inside);
+    var levels: std.StaticBitSet(256) = .empty;
+    for (16..48) |x| {
+        const v = px[(inside * 64 + x) * 4];
+        levels.set(v);
+        try std.testing.expectEqual(v, px[(inside * 64 + x) * 4 + 1]);
+    }
+    try std.testing.expect(levels.count() >= 4);
+    try std.testing.expect(px[(inside * 64 + 30) * 4] > 0);
+    try std.testing.expect(px[(inside * 64 + 33) * 4] < 255);
+    const above = 31 - 2;
+    try std.testing.expectEqual(@as(u8, 0), px[(above * 64 + 31) * 4]);
+    try std.testing.expectEqual(@as(u8, 255), px[(above * 64 + 32) * 4]);
+    try std.testing.expectEqual(@as(u8, 0), px[(inside * 64 + 8) * 4]);
+    try std.testing.expectEqual(@as(u8, 255), px[(inside * 64 + 56) * 4]);
+}
+
+test "with the blur pass off a backdrop blur draws its tint" {
+    const gpa = std.testing.allocator;
+    try requireRaster(gpa, std.testing.io);
+    const sel = prism.drivers.createBestDevice(gpa, std.testing.io) orelse return error.NoPrismDevice;
+    defer sel.device.deinit();
+    const dev = sel.device;
+    var backend = try PrismBackend.init(dev, gpa);
+    defer backend.deinit();
+    backend.blur = false;
+    const target = try dev.createResource(.{ .image = .{ .width = 64, .height = 32, .format = .rgba8_unorm, .usage = .{ .render_target = true } } });
+    defer dev.destroyResource(target);
+
+    const px = try renderBlurOverEdge(gpa, dev, &backend, target, geom.Color.rgb(1, 0, 0));
+    const inside = 31 - 16;
+    for ([_]usize{ 20, 31, 32, 44 }) |x| {
+        try std.testing.expectEqual(@as(u8, 255), px[(inside * 64 + x) * 4]);
+        try std.testing.expectEqual(@as(u8, 0), px[(inside * 64 + x) * 4 + 1]);
+    }
+    try std.testing.expectEqual(@as(u8, 255), px[(inside * 64 + 56) * 4 + 1]);
+}
+
+test "a backdrop blur masks each corner by its own radius" {
+    const gpa = std.testing.allocator;
+    try requireRaster(gpa, std.testing.io);
+    const sel = prism.drivers.createBestDevice(gpa, std.testing.io) orelse return error.NoPrismDevice;
+    defer sel.device.deinit();
+    const dev = sel.device;
+    var backend = try PrismBackend.init(dev, gpa);
+    defer backend.deinit();
+    const target = try dev.createResource(.{ .image = .{ .width = 64, .height = 32, .format = .rgba8_unorm, .usage = .{ .render_target = true } } });
+    defer dev.destroyResource(target);
+    const ctx = try dev.createContext();
+    defer ctx.deinit();
+
+    // White from x 20, so the blur brings grey to x 17 where the box covers it.
+    var list = dl.DisplayList{};
+    defer list.deinit(gpa);
+    try list.append(gpa, .{ .rrect = .{ .rect = .{ .x = 20, .y = 0, .width = 44, .height = 32 }, .radius = 0, .color = geom.Color.rgb(1, 1, 1) } });
+    try list.append(gpa, .{ .backdrop_blur = .{
+        .rect = .{ .x = 16, .y = 8, .width = 32, .height = 16 },
+        .radius = 8,
+        .sigma = 4,
+        .tint = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+        .corners = .{ .tl = 8, .tr = 0, .br = 0, .bl = 0 },
+    } });
+    try backend.render(ctx, target, .{ .width = 64, .height = 32 }, list, geom.Color.rgb(0, 0, 0));
+    const px = try dev.mapResource(target);
+    errdefer printRedRow(px, 64, 31 - 9);
+    errdefer printRedRow(px, 64, 31 - 22);
+    // Rows read back inverted. The round top left corner leaves (17, 9) black,
+    // and the square bottom left corner blurs (17, 22).
+    try std.testing.expectEqual(@as(u8, 0), px[((31 - 9) * 64 + 17) * 4]);
+    try std.testing.expect(px[((31 - 22) * 64 + 17) * 4] > 0);
 }

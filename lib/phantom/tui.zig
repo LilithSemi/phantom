@@ -515,6 +515,10 @@ pub const Session = struct {
     /// screen, a fresh full-screen image costs no more than what has already
     /// been sent, so it is time to send one.
     overlay_pixels: u64,
+    /// The last title that a `WindowTitle` set on the terminal, owned here.
+    shown_title: ?[]u8,
+    /// True after the terminal saved its own title, so `deinit` can restore it.
+    title_saved: bool,
     /// Send a full-screen image on the next frame whatever the damage says.
     /// Set when the geometry changed under the session, or when something other
     /// than the session wrote to the screen.
@@ -724,7 +728,10 @@ pub const Session = struct {
         else
             null;
         errdefer if (self.surface) |*s| s.deinit();
+        if (self.surface) |*s| self.owner.render_device = .{ .device_ptr = &s.device, .context_ptr = &s.ctx };
         self.image_id = 1;
+        self.shown_title = null;
+        self.title_saved = false;
         self.base_id = null;
         self.overlays = .empty;
         self.overlay_pixels = 0;
@@ -762,8 +769,13 @@ pub const Session = struct {
         self.owner.deinit();
         if (linux_open_url_builds) self.platform_host.deinit();
         self.arena.deinit();
+        if (self.shown_title) |t| self.gpa.free(t);
         self.leaveModes();
         self.leaveScreen();
+        if (self.title_saved) {
+            self.writer.writeAll(ansi.title_restore) catch {};
+            self.writer.flush() catch {};
+        }
         self.restoreStderrAndReport();
         self.uninstallHandlers();
         if (self.opts.raw_mode) self.term.leaveRaw();
@@ -928,6 +940,41 @@ pub const Session = struct {
     }
 
     /// Put the cursor back and leave the alternate screen.
+    /// Show the title of the innermost mounted `WindowTitle` as the terminal title,
+    /// which most terminals use for the tab. The terminal's own title is saved
+    /// first and comes back when the last `WindowTitle` unmounts or the session
+    /// ends.
+    fn applyTitle(self: *Session) void {
+        const wanted = self.owner.windowTitle();
+        if (wanted == null) {
+            if (self.title_saved) {
+                self.writer.writeAll(ansi.title_restore) catch {};
+                self.writer.flush() catch {};
+                self.title_saved = false;
+            }
+            if (self.shown_title) |old| self.gpa.free(old);
+            self.shown_title = null;
+            return;
+        }
+        const title = wanted.?;
+        if (self.shown_title) |shown| if (std.mem.eql(u8, shown, title)) return;
+        const copy = self.gpa.dupe(u8, title) catch return;
+        if (!self.title_saved) {
+            self.writer.writeAll(ansi.title_save) catch {};
+            self.title_saved = true;
+        }
+        self.writer.writeAll("\x1b]0;") catch {};
+        // A control byte in the title would end the sequence early and let the
+        // text that follows act as terminal commands.
+        for (copy) |byte| {
+            if (byte >= 0x20 and byte != 0x7f) self.writer.writeByte(byte) catch {};
+        }
+        self.writer.writeAll("\x1b\\") catch {};
+        self.writer.flush() catch {};
+        if (self.shown_title) |old| self.gpa.free(old);
+        self.shown_title = copy;
+    }
+
     fn leaveScreen(self: *Session) void {
         if (!self.opts.own_screen) return;
         self.writer.writeAll(ansi.cursor_show ++ ansi.alt_screen_off) catch {};
@@ -1017,6 +1064,7 @@ pub const Session = struct {
         const ts = std.Io.Clock.now(.awake, self.io);
         self.owner.scheduler.tick(ts.nanoseconds);
         self.owner.flushDirty(&bctx);
+        self.applyTitle();
         // A rebuild can add or remove focusable nodes, so the traversal order is
         // rebuilt from the tree rather than kept incrementally.
         try self.focus_mgr.collect(self.gpa, self.el);
@@ -1025,7 +1073,7 @@ pub const Session = struct {
         const ro = self.el.renderObject() orelse return error.NoRootRenderObject;
         // The dpr is the scale, exactly as the window backend does it.
         _ = ro.layout(phantom.BoxConstraints.tightScaled(self.viewport, self.dpr));
-        try ro.paint(&self.canvas, phantom.PhysicalOffset.zero);
+        try self.focus_mgr.paintWithPopup(ro, &self.canvas, self.owner.popup);
 
         self.frame.clearRetainingCapacity();
         // Only the selected mode ever writes to the screen. Cells and pixels are
@@ -1219,8 +1267,10 @@ pub const Session = struct {
                     self.last_point = mousePoint(m, self.cell_w, self.cell_h);
                     switch (m.kind) {
                         .move => self.dispatch.move(self.el, self.last_point),
-                        .down => self.dispatch.down(self.el, self.last_point),
-                        .up => self.dispatch.up(self.el, self.last_point),
+                        .down => if (m.button == 2) {
+                            _ = phantom.input.Dispatcher.contextMenu(self.el, self.last_point);
+                        } else self.dispatch.down(self.el, self.last_point),
+                        .up => if (m.button != 2) self.dispatch.up(self.el, self.last_point),
                         .scroll => {
                             const s = scrollPixels(m, self.cell_w, self.cell_h);
                             self.dispatch.scroll(self.el, self.last_point, s.dx, s.dy);
@@ -2174,4 +2224,35 @@ test "the row count comes out the same on a HiDPI terminal showing the same grid
         const rows = s.viewport().height / body.lineHeight(ts * s.dpr());
         try std.testing.expectApproxEqRel(@as(f32, 24), rows, 0.0001);
     }
+}
+
+const Titled = struct {
+    title: []const u8,
+
+    fn build(ctx: *phantom.BuildContext, self: *Titled) phantom.Widget {
+        const child = ctx.new(phantom.Text{ .text = "x", .size = 16 }).widget();
+        return ctx.new(phantom.WindowTitle{ .title = self.title, .child = child }).widget();
+    }
+};
+
+test "a WindowTitle sets the terminal title and drops control bytes from it" {
+    const gpa = std.testing.allocator;
+    var collected = std.Io.Writer.Allocating.init(gpa);
+    defer collected.deinit();
+
+    var titled = Titled{ .title = "My\x1b Tab\x07" };
+    var opts = headlessOpts(.stop);
+    opts.writer = &collected.writer;
+    const h = try Headless.open(
+        gpa,
+        "title",
+        "",
+        phantom.Root.of(Titled, Titled.build, &titled),
+        opts,
+    );
+    defer h.close();
+
+    try std.testing.expect(try h.session.step());
+    const written = collected.written();
+    try std.testing.expect(std.mem.indexOf(u8, written, ansi.title_save ++ "\x1b]0;My Tab\x1b\\") != null);
 }

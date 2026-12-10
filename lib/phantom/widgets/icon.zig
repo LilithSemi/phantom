@@ -35,9 +35,7 @@ const RenderIcon = struct {
     size: f32,
     fit: Fit,
     color: geom.Color,
-    /// Borrowed from the widget config, which the app owns for at least as long
-    /// as the element. Nothing here copies it.
-    label: ?[]const u8,
+    label: phantom.focus.OwnedId = .{},
 
     fn layoutFn(base: *RenderObject, c: layout_mod.BoxConstraints) geom.PhysicalSize {
         const self: *RenderIcon = @fieldParentPtr("base", base);
@@ -64,7 +62,7 @@ const RenderIcon = struct {
             .size = box,
             .color = self.color,
             .origin = offset,
-            .label = self.label,
+            .label = self.label.text,
         }) catch |e| {
             // A frame that cannot record one icon still draws the rest of the
             // tree, so this is reported and dropped rather than propagated.
@@ -74,6 +72,7 @@ const RenderIcon = struct {
 
     fn destroyFn(base: *RenderObject, gpa: std.mem.Allocator) void {
         const self: *RenderIcon = @fieldParentPtr("base", base);
+        self.label.deinit(gpa);
         gpa.destroy(self);
     }
 };
@@ -110,6 +109,7 @@ pub const Icon = struct {
     /// text takes, which a theme is free to dim on its own.
     fn resolveColor(self: *const Icon, parent: ?*Element, bctx: *phantom.BuildContext) geom.Color {
         if (self.color) |c| return c;
+        if (phantom.inheritedOf(parent, theme_mod.ContentColor)) |content| return content.color;
         const td = phantom.inheritedOf(parent, theme_mod.ThemeData) orelse theme_mod.defaultTheme(bctx.owner);
         return td.colors.fg;
     }
@@ -130,8 +130,10 @@ pub const Icon = struct {
             .size = self.size,
             .fit = self.fit,
             .color = self.resolveColor(parent, bctx),
-            .label = self.label,
         };
+        errdefer ro.label.deinit(gpa);
+        try ro.label.set(gpa, self.label);
+        ro.base.semantics_label = ro.label.text orelse "";
 
         const el = try gpa.create(Element);
         el.* = .{
@@ -152,7 +154,8 @@ pub const Icon = struct {
         ro.size = self.size;
         ro.fit = self.fit;
         ro.color = self.resolveColor(el.parent, bctx);
-        ro.label = self.label;
+        try ro.label.set(bctx.owner.gpa, self.label);
+        ro.base.semantics_label = ro.label.text orelse "";
     }
 };
 

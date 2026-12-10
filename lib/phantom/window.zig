@@ -171,6 +171,8 @@ pub const Options = struct {
     title: []const u8 = "phantom",
     width: u32 = 800,
     height: u32 = 600,
+    /// Open the window fullscreen. `BuildContext.setFullscreen` changes it later.
+    fullscreen: bool = false,
 
     /// Which lattice backend to open the window on. Null lets lattice probe the
     /// environment, which is what an ordinary application wants.
@@ -271,6 +273,11 @@ pub const Session = struct {
     arena: std.heap.ArenaAllocator,
     sink: phantom.FaultSink,
     owner: phantom.BuildOwner,
+    /// The last title that a `WindowTitle` set, owned here. Null while the
+    /// window shows `Options.title`.
+    owned_title: ?[]u8,
+    /// Whether the pointer lock and the hidden cursor are applied to the surface.
+    lock_applied: bool,
     platform_host: LinuxPlatformHost,
     el: *phantom.Element,
     canvas: phantom.Canvas,
@@ -350,6 +357,8 @@ pub const Session = struct {
         self.opts = opts;
         self.mobile = opts.mobile orelse opened.mobile;
         self.chrome = .{ .ctx = self, .command = chromeCommand, .title = opts.title };
+        self.owned_title = null;
+        self.lock_applied = false;
 
         self.ctx = opened.ctx;
         self.surface = opened.surface;
@@ -357,6 +366,7 @@ pub const Session = struct {
             self.ctx.destroySurface(self.surface.id);
             self.ctx.deinit();
         }
+        if (opts.fullscreen) self.ctx.setFullscreen(self.surface.id, true) catch {};
 
         // `open` already found a device, so this cannot fail through that path.
         // It is still asked rather than assumed, because the answer is the one
@@ -382,6 +392,7 @@ pub const Session = struct {
             else
                 LinuxPlatformHost.init(gpa, io, session_bus_address);
             errdefer self.platform_host.deinit();
+            if (environ) |env| self.platform_host.configureClipboard(env);
             self.owner.platform = self.platform_host.asPlatform();
         } else {
             self.platform_host = {};
@@ -443,6 +454,7 @@ pub const Session = struct {
 
         self.canvas = phantom.Canvas.init(gpa);
         self.canvas.sink = &self.sink;
+        self.backend.sink = &self.sink;
         errdefer self.canvas.deinit();
 
         self.dispatcher = .{};
@@ -453,6 +465,13 @@ pub const Session = struct {
         self.scale = 1.0;
         self.running = true;
         self.drew_frame = false;
+        if (linux_open_url_builds) if (environ) |env| {
+            if (std.mem.eql(u8, env.get("PHANTOM_ATSPI") orelse "", "1")) {
+                self.platform_host.startAccessibility(opts.title, self.el, &self.focus_mgr) catch |err| {
+                    std.log.warn("AT-SPI bridge unavailable: {s}", .{@errorName(err)});
+                };
+            }
+        };
     }
 
     /// Put back everything `init` set up, tree first and window last, so nothing
@@ -462,6 +481,7 @@ pub const Session = struct {
         self.el.deinit(self.gpa);
         self.focus_mgr.deinit(self.gpa);
         self.owner.deinit();
+        if (self.owned_title) |t| self.gpa.free(t);
         if (linux_open_url_builds) self.platform_host.deinit();
         self.arena.deinit();
         self.ctx.destroySurface(self.surface.id);
@@ -482,6 +502,7 @@ pub const Session = struct {
     /// because a terminal has nothing to hold a frame back.
     pub fn step(self: *Session) !bool {
         if (!self.running) return false;
+        if (linux_open_url_builds) self.platform_host.poll();
         if (self.host) |*host| try host.pump();
 
         // Drain already-ready parent-compositor events before testing frame
@@ -490,7 +511,11 @@ pub const Session = struct {
         // frame and remain invisible until a later unrelated client/input event.
         try self.ctx.poll(0, handleEvent, self);
         self.drew_frame = self.ctx.renderAvailable(self.surface.id);
-        if (self.drew_frame) try self.renderFrame();
+        if (self.drew_frame) {
+            if (linux_open_url_builds) self.platform_host.prepareAccessibilityFrame();
+            try self.renderFrame();
+            if (linux_open_url_builds) self.platform_host.finishAccessibilityFrame();
+        }
         try self.ctx.poll(self.opts.poll_ms, handleEvent, self);
         // A hosted client may have written requests while the outer Wayland
         // connection was waiting. Service and flush those requests on this
@@ -526,6 +551,7 @@ pub const Session = struct {
         // with the old numbers. Asking the surface for its target is what makes
         // the current size known, so that has to move up here too.
         const rt = try self.ctx.renderTarget(self.surface.id);
+        self.owner.render_device = .{ .device_ptr = &self.backend.device, .context_ptr = rt.context };
         const vp = phantom.PhysicalSize{
             .width = @floatFromInt(rt.width),
             .height = @floatFromInt(rt.height),
@@ -551,6 +577,7 @@ pub const Session = struct {
         });
 
         self.owner.flushDirty(&bctx);
+        self.applyWindowState();
         // A rebuild can add or remove focusable nodes, so the traversal order is
         // rebuilt from the tree rather than kept incrementally.
         try self.focus_mgr.collect(self.gpa, self.el);
@@ -558,7 +585,7 @@ pub const Session = struct {
         self.canvas.clear();
         const ro = self.el.renderObject() orelse return error.NoRootRenderObject;
         _ = ro.layout(phantom.BoxConstraints.tightScaled(vp, self.scale));
-        try ro.paint(&self.canvas, phantom.PhysicalOffset.zero);
+        try self.focus_mgr.paintWithPopup(ro, &self.canvas, self.owner.popup);
         try self.backend.render(
             rt.context.*,
             rt.target,
@@ -571,6 +598,31 @@ pub const Session = struct {
         // Transient configs produced during this build pass are dead now that
         // mount/update copied everything they keep into the gpa tree.
         _ = self.arena.reset(.retain_capacity);
+    }
+
+    /// Apply what the tree asked of the window: the title of the innermost
+    /// `WindowTitle` and a fullscreen change from `BuildContext.setFullscreen`.
+    fn applyWindowState(self: *Session) void {
+        const wanted = self.owner.windowTitle() orelse self.opts.title;
+        if (!std.mem.eql(u8, wanted, self.chrome.title)) {
+            if (self.gpa.dupe(u8, wanted)) |copy| {
+                self.ctx.setTitle(self.surface.id, copy) catch {};
+                if (self.owned_title) |old| self.gpa.free(old);
+                self.owned_title = copy;
+                self.chrome.title = copy;
+                self.chrome.changed();
+            } else |_| {}
+        }
+        if (self.owner.fullscreen_request) |on| {
+            self.owner.fullscreen_request = null;
+            self.ctx.setFullscreen(self.surface.id, on) catch {};
+        }
+        const want_lock = self.owner.activePointerLock() != null;
+        if (want_lock != self.lock_applied) {
+            self.lock_applied = want_lock;
+            self.ctx.applyPointerConstraint(.{ .kind = if (want_lock) .lock else .none, .region = null });
+            self.ctx.setCursorVisible(self.surface.id, !want_lock);
+        }
     }
 
     /// Turn one compositor event into a dispatch into the tree.
@@ -601,6 +653,7 @@ pub const Session = struct {
         switch (ev) {
             .window_configured => |cfg| {
                 if (cfg.surface != self.surface.id) return;
+                if (linux_open_url_builds) self.platform_host.setAccessibilityActive(cfg.state.activated);
                 self.chrome.visible = !self.mobile and !cfg.state.fullscreen and cfg.decoration_mode == .client_side and self.ctx.capabilities().window_chrome;
                 self.chrome.maximized = cfg.state.maximized;
                 self.chrome.changed();
@@ -622,6 +675,10 @@ pub const Session = struct {
                     else
                         false;
                     if (!hosted) {
+                        if (btn.button == 0x111) {
+                            if (pressed) _ = phantom.input.Dispatcher.contextMenu(self.el, self.last_point);
+                            return;
+                        }
                         if (self.host) |*host| if (pressed) host.clearFocus();
                         if (pressed) self.dispatcher.down(self.el, self.last_point) else self.dispatcher.up(self.el, self.last_point);
                     }
@@ -642,7 +699,22 @@ pub const Session = struct {
                     const hosted = if (self.host) |*host| host.key(k.keycode, k.state == .pressed) else false;
                     if (!hosted) dispatchKey(&self.focus_mgr, k);
                 },
+                .pointer_relative => |r| {
+                    const lock = self.owner.activePointerLock() orelse return;
+                    const f = lock.on_relative orelse return;
+                    f(lock.ctx, .{
+                        .dx = @floatCast(r.dx),
+                        .dy = @floatCast(r.dy),
+                        .dx_unaccel = @floatCast(r.dx_unaccel),
+                        .dy_unaccel = @floatCast(r.dy_unaccel),
+                    });
+                },
                 else => {},
+            },
+            .pointer_constraint_active => |active| {
+                if (active or !self.lock_applied) return;
+                const lock = self.owner.activePointerLock() orelse return;
+                if (lock.on_lost) |f| f(lock.ctx);
             },
             else => {},
         }
@@ -893,4 +965,51 @@ test "runtime mobile shell detection works for a native Linux target" {
     defer env.deinit();
     try env.put("XDG_CURRENT_DESKTOP", "Phosh:GNOME");
     try std.testing.expect(detectMobile(std.testing.allocator, std.testing.io, &env));
+}
+
+const lock_seen = struct {
+    var motion: ?phantom.input.RelativeMotion = null;
+    var lost: u32 = 0;
+    var dummy: u8 = 0;
+    fn onRelative(_: *anyopaque, m: phantom.input.RelativeMotion) void {
+        motion = m;
+    }
+    fn onLost(_: *anyopaque) void {
+        lost += 1;
+    }
+};
+
+fn lockRoot(bctx: *phantom.BuildContext) phantom.Widget {
+    return bctx.new(phantom.PointerLock{
+        .child = (phantom.ColoredBox{ .color = phantom.Color.rgb(0, 0, 0) }).widget(),
+        .locked = true,
+        .on_relative = lock_seen.onRelative,
+        .on_lost = lock_seen.onLost,
+        .ctx = &lock_seen.dummy,
+    }).widget();
+}
+
+test "a locked PointerLock gets relative motion and hears the lock drop" {
+    const gpa = std.testing.allocator;
+    lock_seen.motion = null;
+    lock_seen.lost = 0;
+    var f: Fixture = undefined;
+    f.open(gpa, phantom.Root.plain(lockRoot)) catch |e| switch (e) {
+        error.SkipZigTest => return error.SkipZigTest,
+        else => return e,
+    };
+    defer f.close();
+
+    f.h.setRenderAvailable(true);
+    _ = try f.session.step();
+    try std.testing.expect(f.session.lock_applied);
+
+    f.session.dispatchEvent(.{ .input = .{ .pointer_relative = .{ .dx = 3, .dy = -2, .dx_unaccel = 4, .dy_unaccel = -1 } } });
+    try std.testing.expectEqual(@as(f32, 3), lock_seen.motion.?.dx);
+    try std.testing.expectEqual(@as(f32, -1), lock_seen.motion.?.dy_unaccel);
+
+    f.session.dispatchEvent(.{ .pointer_constraint_active = true });
+    try std.testing.expectEqual(@as(u32, 0), lock_seen.lost);
+    f.session.dispatchEvent(.{ .pointer_constraint_active = false });
+    try std.testing.expectEqual(@as(u32, 1), lock_seen.lost);
 }

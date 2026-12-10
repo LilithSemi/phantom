@@ -4,6 +4,10 @@
 
 const std = @import("std");
 const phantom = @import("phantom");
+const compact_breakpoint = 720;
+const palette = @import("command_palette.zig");
+const Appearance = @import("appearance.zig").Appearance;
+const MediaSession = @import("pages/media.zig").Session;
 
 const Page = struct {
     path: []const u8,
@@ -19,6 +23,20 @@ const pages = [_]Page{
     .{ .path = "/decoration", .title = "Decoration", .build = @import("pages/decoration.zig").build },
     .{ .path = "/media", .title = "Media", .build = @import("pages/media.zig").build },
     .{ .path = "/scrolling", .title = "Scrolling", .build = @import("pages/scrolling.zig").build },
+    .{ .path = "/themes", .title = "Themes", .build = @import("pages/themes.zig").build },
+    .{ .path = "/settings", .title = "Settings", .build = @import("pages/settings.zig").build },
+};
+
+const commands = blk: {
+    const settings = [_]palette.Command{
+        .{ .label = "Text size", .keywords = "settings font typography zoom", .destination = .{ .route = .{ .path = "/settings", .focus_id = "settings-text-size" } } },
+        .{ .label = "Notification frequency", .keywords = "settings change alerts interval", .destination = .{ .route = .{ .path = "/settings", .focus_id = "settings-interval" } } },
+        .{ .label = "Toggle Reduce Motion", .keywords = "settings animation accessibility", .destination = .toggle_motion },
+    };
+    var list: [pages.len + settings.len]palette.Command = undefined;
+    for (pages, 0..) |entry, i| list[i] = .{ .label = "Go to " ++ entry.title, .destination = .{ .route = .{ .path = entry.path } } };
+    @memcpy(list[pages.len..], &settings);
+    break :blk list;
 };
 
 /// One route per page, and "/" shows the first page. The sidebar sits inside
@@ -32,7 +50,211 @@ const routes = blk: {
 };
 
 pub fn root(b: *phantom.BuildContext) phantom.Widget {
-    return b.new(phantom.Router{ .routes = &routes, .not_found = notFound }).widget();
+    return phantom.StatefulWidget(Gallery, b.new(Gallery{}));
+}
+
+const gallery_tags = [_]phantom.MultiSelect.Option{
+    .{ .id = "design", .label = "Design" },
+    .{ .id = "design-review", .label = "Design review" },
+    .{ .id = "accessibility", .label = "Accessibility" },
+    .{ .id = "documentation", .label = "Documentation" },
+    .{ .id = "research", .label = "Research" },
+    .{ .id = "quality", .label = "Quality assurance" },
+    .{ .id = "release", .label = "Release notes" },
+    .{ .id = "usability", .label = "Usability testing" },
+};
+
+const Gallery = struct {
+    pub const State = struct {
+        base: phantom.StateBase = .{},
+        appearance: Appearance = .{},
+        tags: [gallery_tags.len]phantom.MultiSelect.Option = gallery_tags,
+        media_session: MediaSession = .{},
+        theme: phantom.ThemeData = undefined,
+
+        pub fn initState(s: *State, _: *const Gallery) !void {
+            s.appearance = Appearance.load(s.base.gpa(), s.base.element.owner.platform);
+        }
+
+        fn announce(s: *State, message: []const u8) void {
+            phantom.semantics.announce(s.base.element.owner, message) catch
+                s.base.sink().report(.oom, "could not announce appearance settings");
+        }
+
+        fn persist(s: *State) bool {
+            s.appearance.save(s.base.element.owner.platform) catch {
+                s.announce("Appearance changed for this session. It could not be saved.");
+                return false;
+            };
+            return true;
+        }
+
+        fn changeTag(ctx: *anyopaque, index: usize, selected: bool) void {
+            const s: *State = @ptrCast(@alignCast(ctx));
+            s.tags[index].selected = selected;
+            phantom.markNeedsBuild(s);
+        }
+
+        fn changePalette(ctx: *anyopaque, index: usize) void {
+            const s: *State = @ptrCast(@alignCast(ctx));
+            s.appearance.palette = @fromBackingInt(@intCast(index));
+            _ = s.persist();
+            phantom.markNeedsBuild(s);
+        }
+
+        fn changeAccent(ctx: *anyopaque, value: phantom.ColorPicker.Rgb) void {
+            const s: *State = @ptrCast(@alignCast(ctx));
+            s.appearance.accent = value;
+            phantom.markNeedsBuild(s);
+            if (s.persist()) s.announce("Accent color applied.");
+        }
+
+        fn resetAccent(ctx: *anyopaque) void {
+            const s: *State = @ptrCast(@alignCast(ctx));
+            s.appearance.accent = null;
+            phantom.markNeedsBuild(s);
+            if (s.persist()) s.announce("Default accent restored.");
+        }
+
+        fn changeMotion(ctx: *anyopaque, reduced: bool) void {
+            const s: *State = @ptrCast(@alignCast(ctx));
+            _ = s.setMotion(reduced);
+        }
+
+        fn setMotion(s: *State, reduced: bool) bool {
+            s.appearance.reduce_motion = reduced;
+            phantom.markNeedsBuild(s);
+            return s.persist();
+        }
+
+        fn toggleMotion(ctx: *anyopaque) void {
+            const s: *State = @ptrCast(@alignCast(ctx));
+            const reduced = !s.theme.motion.reduce_motion;
+            if (s.setMotion(reduced)) s.announce(if (reduced) "Reduce motion on." else "Reduce motion off.");
+        }
+
+        fn saveDivider(ctx: *anyopaque, fraction: f32) void {
+            const s: *State = @ptrCast(@alignCast(ctx));
+            s.appearance.divider_fraction = fraction;
+            _ = s.persist();
+        }
+
+        fn resetAppearance(ctx: *anyopaque) void {
+            const s: *State = @ptrCast(@alignCast(ctx));
+            s.appearance = .{};
+            phantom.markNeedsBuild(s);
+            Appearance.clear(s.base.element.owner.platform) catch {
+                s.announce("Appearance reset for this session. Saved settings could not be cleared.");
+                return;
+            };
+            s.announce("Appearance reset.");
+        }
+
+        pub fn build(s: *State, b: *phantom.BuildContext) !phantom.Widget {
+            const initial = if (b.owner.environ) |env| env.get("PHANTOM_DEMO_ROUTE") orelse "/" else "/";
+            s.theme = phantom.Theme.of(b).*.withPalette(s.appearance.palette);
+            if (s.appearance.accent) |value| s.theme = s.theme.withAccent(phantom.ColorPicker.color(value));
+            if (s.appearance.reduce_motion) |reduced| s.theme.motion.reduce_motion = reduced;
+            return b.new(phantom.Theme{
+                .data = &s.theme,
+                .child = b.new(phantom.Router{ .routes = &routes, .initial = initial, .not_found = notFound }).widget(),
+            }).widget();
+        }
+    };
+};
+
+fn galleryState(b: *phantom.BuildContext) *Gallery.State {
+    const gallery_type = phantom.StatefulWidget(Gallery, &Gallery{}).vtable;
+    var parent = b.element;
+    while (parent) |element| : (parent = element.parent) {
+        if (element.vtable == gallery_type) return @ptrCast(@alignCast(element.state.?));
+    }
+    unreachable; // Gallery routes are built beneath the Gallery root.
+}
+
+pub fn mediaSession(b: *phantom.BuildContext) *MediaSession {
+    return &galleryState(b).media_session;
+}
+
+pub fn tagPicker(b: *phantom.BuildContext) phantom.Widget {
+    const state = galleryState(b);
+    return b.new(phantom.MultiSelect{
+        .id = "gallery-tags",
+        .label = "Available tags",
+        .options = &state.tags,
+        .on_change = Gallery.State.changeTag,
+        .ctx = state,
+    }).widget();
+}
+
+pub fn themePicker(b: *phantom.BuildContext) phantom.Widget {
+    const state = galleryState(b);
+    return b.new(phantom.RadioGroup{
+        .label = "Gallery theme",
+        .items = &.{
+            .{ .label = "Dark" },
+            .{ .label = "Light" },
+            .{ .label = "High contrast" },
+        },
+        .selected = @backingInt(state.appearance.palette),
+        .on_changed = Gallery.State.changePalette,
+        .ctx = state,
+    }).widget();
+}
+
+pub fn accentPicker(b: *phantom.BuildContext) phantom.Widget {
+    const state = galleryState(b);
+    const theme = phantom.Theme.of(b);
+    return wrappedRow(b, 8, .center, &.{
+        b.new(phantom.ColorPicker{
+            .id = "gallery-accent-picker",
+            .label = "Edit accent",
+            .value = state.appearance.accent orelse phantom.ColorPicker.fromColor(theme.accent),
+            .on_apply = Gallery.State.changeAccent,
+            .ctx = state,
+        }).widget(),
+        b.new(phantom.Button{
+            .variant = .secondary,
+            .enabled = state.appearance.accent != null,
+            .on_tap = Gallery.State.resetAccent,
+            .ctx = state,
+            .child = text(b, "Reset accent", .{}),
+        }).widget(),
+    });
+}
+
+pub fn motionToggle(b: *phantom.BuildContext) phantom.Widget {
+    return b.new(phantom.Switch{
+        .label = "Reduce motion",
+        .value = phantom.Theme.of(b).motion.reduce_motion,
+        .on_changed = Gallery.State.changeMotion,
+        .ctx = galleryState(b),
+    }).widget();
+}
+
+pub fn resetAppearanceButton(b: *phantom.BuildContext) phantom.Widget {
+    return b.new(phantom.Button{
+        .variant = .secondary,
+        .on_tap = Gallery.State.resetAppearance,
+        .ctx = galleryState(b),
+        .child = text(b, "Reset appearance", .{}),
+    }).widget();
+}
+
+pub fn recordsSplitView(b: *phantom.BuildContext, primary: phantom.Widget, secondary: phantom.Widget, compact: bool) phantom.Widget {
+    const state = galleryState(b);
+    return b.new(phantom.SplitView{
+        .primary = primary,
+        .secondary = secondary,
+        .primary_min_width = 340,
+        .secondary_min_width = 180,
+        .fraction = state.appearance.divider_fraction,
+        .on_fraction_changed = Gallery.State.saveDivider,
+        .ctx = state,
+        .show_secondary = !compact,
+        .label = "Resize records and details",
+        .id = "record-details-divider",
+    }).widget();
 }
 
 fn shellFor(comptime index: usize) *const fn (*phantom.BuildContext) phantom.Widget {
@@ -48,13 +270,28 @@ fn notFound(b: *phantom.BuildContext) phantom.Widget {
 }
 
 fn shell(b: *phantom.BuildContext, comptime selected: ?usize) phantom.Widget {
+    const background = struct {
+        fn build(context: *phantom.BuildContext) phantom.Widget {
+            return shellBackground(context, selected);
+        }
+    }.build;
+    return phantom.StatefulWidget(palette.Palette, b.new(palette.Palette{
+        .background = background,
+        .commands = &commands,
+        .toggle_motion = Gallery.State.toggleMotion,
+        .ctx = galleryState(b),
+    }));
+}
+
+fn shellBackground(b: *phantom.BuildContext, comptime selected: ?usize) phantom.Widget {
     const theme = phantom.Theme.of(b);
     const scaffold = b.new(phantom.NavigationScaffold{
         .body = .{ .build = bodyBuilder(selected) },
         .navigation = .{ .build = navigationBuilder(selected) },
         .title = .{ .build = titleBuilder(selected) },
+        .breakpoint = compact_breakpoint,
     });
-    return b.new(phantom.DecoratedBox{ .color = theme.colors.bg, .child = scaffold.widget() }).widget();
+    return b.new(phantom.DecoratedBox{ .color = theme.color(.surface_low), .child = scaffold.widget() }).widget();
 }
 
 fn bodyBuilder(comptime selected: ?usize) *const fn (?*anyopaque, *phantom.BuildContext) phantom.Widget {
@@ -81,37 +318,51 @@ fn titleBuilder(comptime selected: ?usize) *const fn (?*anyopaque, *phantom.Buil
         fn build(_: ?*anyopaque, b: *phantom.BuildContext) phantom.Widget {
             const theme = phantom.Theme.of(b);
             const title = if (selected) |index| pages[index].title else "Not found";
-            return text(b, title, .{ .font = theme.body_bold_font, .size = 20 });
+            return text(b, title, .{ .font = theme.body_bold_font, .size = theme.typography.heading, .heading_level = .h1 });
         }
     }.build;
 }
 
 fn sidebar(b: *phantom.BuildContext, selected: ?usize) phantom.Widget {
     const theme = phantom.Theme.of(b);
+    const compact = phantom.MediaQuery.of(b).size.width < compact_breakpoint;
     var items: [pages.len + 1]phantom.Widget = undefined;
     items[0] = b.new(phantom.Padding{
         .insets = .{ .left = 12, .top = 8, .bottom = 16 },
-        .child = text(b, "Phantom", .{ .font = theme.heading_font, .size = 22, .color = theme.accent }),
+        .child = b.new(phantom.Row(.{
+            .cross = .center,
+            .gap = 10,
+            .children = b.newSlice(phantom.Widget, &.{
+                b.new(phantom.Icon{ .id = .torii, .size = 24, .color = theme.accent }).widget(),
+                text(b, "Phantom", .{ .font = theme.heading_font, .size = 22 }),
+            }),
+        })).widget(),
     }).widget();
     for (pages, 1..) |p, i| {
         const current = selected == i - 1;
         const label = text(b, p.title, .{
             .font = if (current) theme.body_bold_font else theme.body_font,
-            .size = 18,
-            .color = if (current) theme.accent else theme.colors.fg_primary,
+            .size = theme.typography.label,
+            .color = if (current) theme.color(.on_secondary_container) else theme.color(.on_surface),
         });
         const entry = b.new(phantom.DecoratedBox{
-            .color = if (current) theme.colors.bg_medium else null,
-            .radius = 8,
+            .color = if (current) theme.color(.secondary_container) else null,
+            .radius = theme.shape.full,
             .child = b.new(phantom.Padding{
-                .insets = .symmetric(12, 8),
-                .child = b.new(phantom.Row(.{ .children = b.newSlice(phantom.Widget, &.{label}) })).widget(),
+                .insets = .symmetric(12, 10),
+                .child = label,
             }).widget(),
         });
-        items[i] = b.new(phantom.RouteLink{ .to = p.path, .child = entry.widget() }).widget();
+        items[i] = b.new(phantom.RouteLink{
+            .to = p.path,
+            .child = entry.widget(),
+            .keyboard = compact,
+            .current = current,
+        }).widget();
     }
-    const list = b.new(phantom.Column(.{ .children = b.newSlice(phantom.Widget, &items) }));
+    const list = b.new(phantom.Column(.{ .cross = .stretch, .gap = 4, .children = b.newSlice(phantom.Widget, &items) }));
     const scroll = b.new(phantom.ScrollView{
+        .keyboard_navigation = !compact,
         .child = b.new(phantom.Padding{ .insets = .all(12), .child = list.widget() }).widget(),
     });
     return b.new(phantom.DecoratedBox{ .color = theme.colors.bg_dark, .child = scroll.widget() }).widget();
@@ -124,6 +375,7 @@ pub const TextStyle = struct {
     size: ?f32 = null,
     color: ?phantom.Color = null,
     wrap: bool = false,
+    heading_level: ?phantom.semantics.HeadingLevel = null,
 };
 
 pub fn text(b: *phantom.BuildContext, value: []const u8, style: TextStyle) phantom.Widget {
@@ -133,6 +385,7 @@ pub fn text(b: *phantom.BuildContext, value: []const u8, style: TextStyle) phant
         .size = style.size,
         .color = style.color,
         .wrap = style.wrap,
+        .heading_level = style.heading_level,
     }).widget();
 }
 
@@ -147,36 +400,48 @@ pub fn format(b: *phantom.BuildContext, comptime fmt: []const u8, args: anytype)
 /// A page: its title, then its sections in a padded column that scrolls.
 pub fn page(b: *phantom.BuildContext, title: []const u8, sections: []const phantom.Widget) phantom.Widget {
     const theme = phantom.Theme.of(b);
-    const compact = phantom.MediaQuery.of(b).size.width < 720;
+    const compact = phantom.MediaQuery.of(b).size.width < compact_breakpoint;
     var children: std.ArrayList(phantom.Widget) = .empty;
     children.ensureTotalCapacity(b.arena, sections.len + @intFromBool(!compact)) catch {
         b.sink().report(.oom, "out of memory building a gallery page");
         return text(b, title, .{});
     };
     if (!compact) {
-        children.appendAssumeCapacity(b.new(phantom.Padding{
-            .insets = .{ .bottom = 24 },
-            .child = text(b, title, .{ .font = theme.heading_font, .size = 36 }),
-        }).widget());
+        children.appendAssumeCapacity(text(b, title, .{ .font = theme.heading_font, .size = theme.typography.page_title, .heading_level = .h1 }));
     }
     children.appendSliceAssumeCapacity(sections);
-    const column = b.new(phantom.Column(.{ .children = children.items }));
-    return b.new(phantom.ScrollView{
-        .child = b.new(phantom.Padding{ .insets = .all(if (compact) 16 else 32), .child = column.widget() }).widget(),
+    const column = b.new(phantom.Column(.{ .cross = .stretch, .gap = 16, .children = children.items }));
+    return b.new(phantom.DecoratedBox{
+        .color = theme.colors.bg,
+        .child = b.new(phantom.ScrollView{
+            .child = b.new(phantom.Padding{
+                .insets = .all(if (compact) 12 else 32),
+                .child = b.new(phantom.Align{
+                    .alignment = .top_left,
+                    .child = b.new(phantom.SizedBox{ .max_width = 880, .child = column.widget() }).widget(),
+                }).widget(),
+            }).widget(),
+        }).widget(),
     }).widget();
 }
 
-/// A one-line caption above a live example.
+/// A caption and its live example on a shared surface.
 pub fn section(b: *phantom.BuildContext, caption: []const u8, example: phantom.Widget) phantom.Widget {
     const theme = phantom.Theme.of(b);
-    const column = b.new(phantom.Column(.{ .children = b.newSlice(phantom.Widget, &.{
-        b.new(phantom.Padding{
-            .insets = .{ .bottom = 10 },
-            .child = text(b, caption, .{ .size = 16, .color = theme.colors.fg_muted, .wrap = true }),
+    const compact = phantom.MediaQuery.of(b).size.width < compact_breakpoint;
+    return b.new(phantom.DecoratedBox{
+        .color = theme.color(.surface),
+        .radius = theme.radius,
+        .border_color = phantom.Color.mix(theme.color(.surface), theme.color(.border), 0.45),
+        .border_width = 1,
+        .child = b.new(phantom.Padding{
+            .insets = .all(if (compact) 12 else 20),
+            .child = b.new(phantom.Column(.{ .gap = 14, .children = b.newSlice(phantom.Widget, &.{
+                text(b, caption, .{ .font = theme.body_bold_font, .size = theme.typography.section_title, .wrap = true, .heading_level = .h2 }),
+                example,
+            }) })).widget(),
         }).widget(),
-        example,
-    }) }));
-    return b.new(phantom.Padding{ .insets = .{ .bottom = 32 }, .child = column.widget() }).widget();
+    }).widget();
 }
 
 /// A fixed-size block of colour, for layout examples.
@@ -188,16 +453,13 @@ pub fn swatch(b: *phantom.BuildContext, color: phantom.Color, width: f32, height
     }).widget();
 }
 
-/// Children laid out in a row with a gap between them.
-pub fn spacedRow(b: *phantom.BuildContext, gap: f32, cross: phantom.CrossAxisAlignment, items: []const phantom.Widget) phantom.Widget {
-    const spaced = b.arena.alloc(phantom.Widget, items.len) catch {
-        b.sink().report(.oom, "out of memory building a gallery row");
-        return b.new(phantom.Row(.{ .cross = cross, .children = items })).widget();
-    };
-    for (items, spaced, 0..) |item, *out, i| {
-        out.* = if (i + 1 == items.len) item else b.new(phantom.Padding{ .insets = .{ .right = gap }, .child = item }).widget();
-    }
-    return b.new(phantom.Row(.{ .cross = cross, .children = spaced })).widget();
+pub fn wrappedRow(b: *phantom.BuildContext, gap: f32, cross: phantom.CrossAxisAlignment, items: []const phantom.Widget) phantom.Widget {
+    return b.new(phantom.Wrap(.{
+        .gap = gap,
+        .run_gap = 12,
+        .cross = cross,
+        .children = b.newSlice(phantom.Widget, items),
+    })).widget();
 }
 
 /// Children laid out in a column with a gap between them.

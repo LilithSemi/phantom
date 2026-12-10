@@ -6,6 +6,37 @@ const pointer = @import("pointer.zig");
 /// type-erased above only because text.zig does import this module.
 const icon_builtin = @import("icon/builtin.zig");
 
+pub const GradientStop = struct { offset: f32, color: geom.Color };
+
+/// A linear gradient. `angle` is in CSS degrees: 180 goes from top to bottom
+/// and 90 from left to right. The stops borrow storage for the frame.
+pub const Gradient = struct {
+    angle: f32 = 180,
+    /// Two or more stops. The first starts the gradient at the start edge and the
+    /// last ends it at the far edge, and a backend draws only those two.
+    stops: []const GradientStop,
+
+    /// The color at `offset` along the gradient line.
+    pub fn colorAt(self: Gradient, offset: f32) geom.Color {
+        if (self.stops.len == 0) return .{};
+        const a = self.stops[0];
+        const b = self.stops[self.stops.len - 1];
+        if (offset <= a.offset) return a.color;
+        if (offset >= b.offset) return b.color;
+        return geom.Color.mix(a.color, b.color, (offset - a.offset) / (b.offset - a.offset));
+    }
+
+    pub fn eql(a: Gradient, b: Gradient) bool {
+        if (a.angle != b.angle or a.stops.len != b.stops.len) return false;
+        for (a.stops, b.stops) |x, y| {
+            if (x.offset != y.offset or !std.meta.eql(x.color, y.color)) return false;
+        }
+        return true;
+    }
+};
+
+pub const CornerRadii = struct { tl: f32, tr: f32, br: f32, bl: f32 };
+
 pub const RRect = struct {
     rect: geom.PhysicalRect,
     radius: f32,
@@ -13,6 +44,53 @@ pub const RRect = struct {
     stroke_width: f32 = 0, // physical px; 0 = filled, >0 = inside border ring
     hover_color: ?geom.Color = null, // DOM :hover only; Prism ignores
     active_color: ?geom.Color = null, // DOM :active only; Prism ignores
+    /// Fills in place of `color`. A stroke ignores it and stays solid.
+    gradient: ?Gradient = null,
+    /// Radii for each corner in place of `radius`. The character grid ignores them.
+    corners: ?CornerRadii = null,
+
+    /// The one color for a backend that cannot draw a gradient: the middle of
+    /// the gradient for a fill, else `color`.
+    pub fn flatColor(self: RRect) geom.Color {
+        if (self.stroke_width > 0) return self.color;
+        const g = self.gradient orelse return self.color;
+        return g.colorAt(0.5);
+    }
+
+    fn eql(a: RRect, b: RRect) bool {
+        var x = a;
+        var y = b;
+        x.gradient = null;
+        y.gradient = null;
+        if (!std.meta.eql(x, y)) return false;
+        if (a.gradient == null or b.gradient == null) return a.gradient == null and b.gradient == null;
+        return a.gradient.?.eql(b.gradient.?);
+    }
+};
+
+/// A soft shadow of a rounded rectangle, drawn before the surface that casts
+/// it. The surface covers the interior, so only the soft edge shows. `offset`,
+/// `blur` and `spread` are in physical px, as CSS `box-shadow` uses them. The
+/// character grid skips this primitive, because a cell cannot show a soft edge.
+pub const Shadow = struct {
+    rect: geom.PhysicalRect,
+    radius: f32,
+    offset: geom.PhysicalOffset,
+    blur: f32,
+    spread: f32 = 0,
+    color: geom.Color,
+};
+
+/// Blurs what is drawn behind `rect` with a gaussian of `sigma` physical px,
+/// clipped to the rounded box, then fills the box with `tint`. A backend that
+/// cannot blur only fills the box with `tint`.
+pub const BackdropBlur = struct {
+    rect: geom.PhysicalRect,
+    radius: f32,
+    sigma: f32,
+    tint: geom.Color,
+    /// Radii for each corner in place of `radius`. The character grid ignores them.
+    corners: ?CornerRadii = null,
 };
 
 /// A single positioned glyph within a laid-out text run. `x`/`y` are baseline-
@@ -44,12 +122,14 @@ pub const TextRun = struct {
     /// italic, so a real italic face is never slanted twice.
     italic: bool = false,
     underline: bool = false,
+    accessibility_hidden: bool = false,
 };
 
 pub const ScrollRegion = struct {
     viewport: geom.PhysicalRect,
     offset: geom.PhysicalOffset,
     content: geom.PhysicalSize,
+    scrollbar: ?struct { thumb: geom.Color, track: geom.Color } = null,
     /// The handlers of the render object that scrolls this region. A backend
     /// that scrolls by itself uses them to send the new offset back.
     handlers: ?*pointer.PointerHandlers = null,
@@ -58,6 +138,9 @@ pub const ScrollRegion = struct {
     /// when this changed since its last frame, and keeps the host's own
     /// offset when it did not.
     moved: u32 = 0,
+    inert: bool = false,
+    /// Whether the host may adjust the scroll offset when the painted subtree changes.
+    host_scroll_anchor: bool = true,
 };
 
 /// A rounded rectangle that bounds everything drawn until the matching
@@ -71,6 +154,8 @@ pub const ScrollRegion = struct {
 pub const ClipRegion = struct {
     rect: geom.PhysicalRect,
     radius: f32 = 0,
+    /// The browser lets pointer events reach the content behind this clip.
+    pointer_transparent: bool = false,
 };
 
 pub const ImagePrimitive = struct {
@@ -122,6 +207,8 @@ pub const IconPrimitive = struct {
 
 pub const Primitive = union(enum) {
     rrect: RRect,
+    shadow: Shadow,
+    backdrop_blur: BackdropBlur,
     text: TextRun,
     push_scroll: ScrollRegion,
     pop_scroll: void,
@@ -140,14 +227,16 @@ pub const Primitive = union(enum) {
 ///
 /// Every slice is compared by CONTENT, because the storage behind it is reused
 /// from frame to frame: `TextRun.glyphs` and `TextRun.text` borrow RenderText's
-/// buffers and `IconPrimitive.label` borrows the caller's, so comparing pointers
-/// would call a changed label unchanged. The two type-erased pointers, `font`
-/// and `image`, are compared by identity instead: both refer to objects that
-/// outlive the frame and are not rewritten in place.
+/// buffers, and `IconPrimitive.label` and `Gradient.stops` borrow the caller's,
+/// so comparing pointers would call a changed label unchanged. The two
+/// type-erased pointers, `font` and `image`, are compared by identity instead:
+/// both refer to objects that outlive the frame and are not rewritten in place.
 pub fn primitiveEql(a: Primitive, b: Primitive) bool {
     if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
     return switch (a) {
-        .rrect => |x| std.meta.eql(x, b.rrect),
+        .rrect => |x| x.eql(b.rrect),
+        .shadow => |x| std.meta.eql(x, b.shadow),
+        .backdrop_blur => |x| std.meta.eql(x, b.backdrop_blur),
         .text => |x| t: {
             const y = b.text;
             break :t x.font == y.font and
@@ -213,12 +302,14 @@ pub const Snapshot = struct {
     /// alignment instead of needing a cast out of a `[]u8`.
     glyphs: std.ArrayList(PositionedGlyph) = .empty,
     bytes: std.ArrayList(u8) = .empty,
+    stops: std.ArrayList(GradientStop) = .empty,
     captured: bool = false,
 
     pub fn deinit(self: *Snapshot, gpa: std.mem.Allocator) void {
         self.prims.deinit(gpa);
         self.glyphs.deinit(gpa);
         self.bytes.deinit(gpa);
+        self.stops.deinit(gpa);
         self.* = undefined;
     }
 
@@ -253,20 +344,24 @@ pub const Snapshot = struct {
         // part way and leave the slices rebased onto it dangling.
         var total_glyphs: usize = 0;
         var total_bytes: usize = 0;
+        var total_stops: usize = 0;
         for (list.primitives.items) |p| switch (p) {
             .text => |t| {
                 total_glyphs += t.glyphs.len;
                 total_bytes += t.text.len;
             },
             .icon => |i| total_bytes += if (i.label) |l| l.len else 0,
+            .rrect => |r| total_stops += if (r.gradient) |g| g.stops.len else 0,
             else => {},
         };
         try self.prims.ensureTotalCapacity(gpa, list.primitives.items.len);
         try self.glyphs.ensureTotalCapacity(gpa, total_glyphs);
         try self.bytes.ensureTotalCapacity(gpa, total_bytes);
+        try self.stops.ensureTotalCapacity(gpa, total_stops);
         self.prims.clearRetainingCapacity();
         self.glyphs.clearRetainingCapacity();
         self.bytes.clearRetainingCapacity();
+        self.stops.clearRetainingCapacity();
 
         for (list.primitives.items) |p| {
             var copy = p;
@@ -277,6 +372,9 @@ pub const Snapshot = struct {
                 },
                 .icon => |*i| {
                     if (i.label) |l| i.label = self.appendBytes(l);
+                },
+                .rrect => |*r| {
+                    if (r.gradient) |*g| g.stops = self.appendStops(g.stops);
                 },
                 else => {},
             }
@@ -291,6 +389,12 @@ pub const Snapshot = struct {
         return self.glyphs.items[start..][0..src.len];
     }
 
+    fn appendStops(self: *Snapshot, src: []const GradientStop) []const GradientStop {
+        const start = self.stops.items.len;
+        self.stops.appendSliceAssumeCapacity(src);
+        return self.stops.items[start..][0..src.len];
+    }
+
     fn appendBytes(self: *Snapshot, src: []const u8) []const u8 {
         const start = self.bytes.items.len;
         self.bytes.appendSliceAssumeCapacity(src);
@@ -300,12 +404,17 @@ pub const Snapshot = struct {
 
 pub const DisplayList = struct {
     primitives: std.ArrayList(Primitive) = .empty,
+    /// Borrowed accessibility snapshot for the frame.
+    semantics: []const @import("semantics.zig").Node = &.{},
+    announcement: ?@import("semantics.zig").Announcement = null,
 
     pub fn deinit(self: *DisplayList, gpa: std.mem.Allocator) void {
         self.primitives.deinit(gpa);
     }
     pub fn clear(self: *DisplayList) void {
         self.primitives.clearRetainingCapacity();
+        self.semantics = &.{};
+        self.announcement = null;
     }
     pub fn append(self: *DisplayList, gpa: std.mem.Allocator, p: Primitive) !void {
         try self.primitives.append(gpa, p);
@@ -457,4 +566,105 @@ test "an empty frame after a drawn one is a difference, and stays quiet after th
     list.clear();
     try std.testing.expect(try snap.differs(gpa, list));
     try std.testing.expect(!try snap.differs(gpa, list));
+}
+
+test "a gradient gives the first stop at 0, the second at 1 and a mix between" {
+    const stops = [_]GradientStop{
+        .{ .offset = 0, .color = .{ .r = 1, .g = 0, .b = 0 } },
+        .{ .offset = 1, .color = .{ .r = 0, .g = 0, .b = 1 } },
+    };
+    const g: Gradient = .{ .stops = &stops };
+    try std.testing.expectEqual(@as(f32, 180), g.angle);
+    try std.testing.expectEqual(stops[0].color, g.colorAt(0));
+    try std.testing.expectEqual(stops[1].color, g.colorAt(1));
+    const mid = g.colorAt(0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), mid.r, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), mid.b, 0.001);
+}
+
+test "a filled gradient rrect has the gradient midpoint as its flat color, a stroke keeps its color" {
+    const stops = [_]GradientStop{
+        .{ .offset = 0, .color = .{ .r = 1, .g = 0, .b = 0 } },
+        .{ .offset = 1, .color = .{ .r = 0, .g = 1, .b = 0 } },
+    };
+    var r: RRect = .{
+        .rect = .{ .x = 0, .y = 0, .width = 4, .height = 4 },
+        .radius = 0,
+        .color = .{ .r = 0, .g = 0, .b = 1 },
+        .gradient = .{ .stops = &stops },
+    };
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), r.flatColor().g, 0.001);
+    try std.testing.expectEqual(@as(f32, 0), r.flatColor().b);
+    r.stroke_width = 1;
+    try std.testing.expectEqual(r.color, r.flatColor());
+}
+
+test "a gradient is compared by its stops, so a reused stop buffer cannot hide a change" {
+    const gpa = std.testing.allocator;
+    var snap: Snapshot = .{};
+    defer snap.deinit(gpa);
+
+    var stops = [_]GradientStop{
+        .{ .offset = 0, .color = .{ .r = 1, .g = 0, .b = 0 } },
+        .{ .offset = 1, .color = .{ .r = 0, .g = 0, .b = 1 } },
+    };
+    var list: DisplayList = .{};
+    defer list.deinit(gpa);
+    try list.append(gpa, .{ .rrect = .{
+        .rect = .{ .x = 0, .y = 0, .width = 10, .height = 10 },
+        .radius = 0,
+        .color = .{ .r = 1, .g = 1, .b = 1 },
+        .gradient = .{ .stops = &stops },
+        .corners = .{ .tl = 0, .tr = 2, .br = 4, .bl = 6 },
+    } });
+    try std.testing.expect(try snap.differs(gpa, list));
+    try std.testing.expect(!try snap.differs(gpa, list));
+
+    stops[1].color = .{ .r = 0, .g = 1, .b = 0 };
+    try std.testing.expect(try snap.differs(gpa, list));
+    try std.testing.expect(!try snap.differs(gpa, list));
+
+    list.primitives.items[0].rrect.corners.?.br = 5;
+    try std.testing.expect(try snap.differs(gpa, list));
+}
+
+test "a shadow that changes its blur is a difference" {
+    const gpa = std.testing.allocator;
+    var snap: Snapshot = .{};
+    defer snap.deinit(gpa);
+
+    var list: DisplayList = .{};
+    defer list.deinit(gpa);
+    try list.append(gpa, .{ .shadow = .{
+        .rect = .{ .x = 0, .y = 0, .width = 10, .height = 10 },
+        .radius = 2,
+        .offset = .{ .x = 0, .y = 4 },
+        .blur = 8,
+        .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.3 },
+    } });
+    try std.testing.expect(try snap.differs(gpa, list));
+    try std.testing.expect(!try snap.differs(gpa, list));
+
+    list.primitives.items[0].shadow.blur = 9;
+    try std.testing.expect(try snap.differs(gpa, list));
+}
+
+test "a backdrop blur that changes its sigma is a difference" {
+    const gpa = std.testing.allocator;
+    var snap: Snapshot = .{};
+    defer snap.deinit(gpa);
+
+    var list: DisplayList = .{};
+    defer list.deinit(gpa);
+    try list.append(gpa, .{ .backdrop_blur = .{
+        .rect = .{ .x = 0, .y = 0, .width = 10, .height = 10 },
+        .radius = 2,
+        .sigma = 6,
+        .tint = .{ .r = 1, .g = 1, .b = 1, .a = 0.2 },
+    } });
+    try std.testing.expect(try snap.differs(gpa, list));
+    try std.testing.expect(!try snap.differs(gpa, list));
+
+    list.primitives.items[0].backdrop_blur.sigma = 7;
+    try std.testing.expect(try snap.differs(gpa, list));
 }

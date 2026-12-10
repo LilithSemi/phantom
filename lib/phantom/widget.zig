@@ -84,6 +84,10 @@ pub const Element = struct {
     state: ?*anyopaque = null,
     state_vtable: ?*const StateVTable = null,
     dirty: bool = false,
+    /// A departing visual subtree excluded from input and accessibility traversal.
+    inert: bool = false,
+    /// Popup content is positioned outside its parent scroll view.
+    detached_focus: bool = false,
     /// Set while the owner lists this element as a `MediaQuery.of` reader.
     media_dependent: bool = false,
     depth: u32 = 0,
@@ -104,11 +108,29 @@ pub const Element = struct {
         return null;
     }
 
+    /// Release input captured before this subtree began its exit.
+    pub fn releaseInput(self: *Element) void {
+        self.owner.forgetPointer(self);
+        if (self.render_object) |ro| {
+            if (ro.focus) |focus| {
+                if (self.owner.clipboard_target == focus) self.owner.clipboard_target = null;
+            }
+        }
+        if (self.owner.popup) |popup| {
+            if (popup.element == self) self.owner.popup = null;
+        }
+        if (self.child) |child| child.releaseInput();
+        for (self.children.items) |child| child.releaseInput();
+    }
+
     /// Recursively tear down: child first, then this state object, then this own render
     /// object, then the element itself. A render-object element's own render object is
     /// freed here. Its child's render object is owned by the child element and freed by
     /// that child's deinit, so no double free.
     pub fn deinit(self: *Element, gpa: std.mem.Allocator) void {
+        if (self.owner.popup) |popup| if (popup.element == self) {
+            self.owner.popup = null;
+        };
         self.owner.removeFromDirty(self);
         self.owner.forgetMediaDependent(self);
         self.owner.forgetPointer(self);
@@ -213,14 +235,16 @@ pub const Element = struct {
     /// re-point the nearest ancestor render object at this subtree's render object so the
     /// render object tree stays wired. Idempotent when nothing changed (the counter case).
     pub fn reattachAfterChildChange(self: *Element) void {
-        // Single-child assumption: `anc.child` is the one spine leading to `self`. When
-        // multi-child (Column/Row) lands, this up-walk must be revisited.
-        var a: ?*Element = self.parent;
-        while (a) |anc| : (a = anc.parent) {
-            if (anc.render_object) |ro| {
-                if (anc.child) |ac| ro.adoptChild(ac.renderObject());
+        var child = self;
+        while (child.parent) |parent| {
+            // The caller attaches a newly mounted child after mount returns.
+            // Until then its parent's slot can still refer to the old element.
+            if (parent.child != child) return;
+            if (parent.render_object) |ro| {
+                ro.adoptChild(child.renderObject());
                 return;
             }
+            child = parent;
         }
     }
 };
@@ -464,4 +488,31 @@ test "updateChild updates same-type in place and replaces on type change" {
     try std.testing.expect(c3 != c2);
     try std.testing.expectEqualStrings(@typeName(phantom.ErrorBox), c3.?.type_name);
     c3.?.deinit(std.testing.allocator);
+}
+
+test "mounting a replacement component waits for its parent to attach it" {
+    const Replacement = struct {
+        pub const State = struct {
+            base: StateBase = .{},
+
+            pub fn build(_: *@This(), b: *BuildContext) anyerror!Widget {
+                return b.new(phantom.SizedBox{
+                    .width = 64,
+                    .height = 48,
+                    .child = b.new(phantom.ColoredBox{ .color = .{} }).widget(),
+                }).widget();
+            }
+        };
+    };
+    const leaf = phantom.ColoredBox{ .color = .{} };
+    var wrapper = phantom.Padding{ .insets = .all(4), .child = leaf.widget() };
+    var h = try phantom.testing.mount(std.testing.allocator, wrapper.widget());
+    defer h.deinit();
+
+    var b = BuildContext{ .arena = h.arena.allocator(), .owner = h.owner };
+    const replacement: Replacement = .{};
+    wrapper.child = phantom.StatefulWidget(Replacement, &replacement);
+    try wrapper.widget().update(h.root, &b);
+    const size = h.root.renderObject().?.layout(.{ .max_width = 200, .max_height = 200 });
+    try std.testing.expectEqual(phantom.PhysicalSize{ .width = 72, .height = 56 }, size);
 }

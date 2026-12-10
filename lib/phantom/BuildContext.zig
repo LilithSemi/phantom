@@ -28,6 +28,24 @@ pub fn gpa(self: *const BuildContext) std.mem.Allocator {
     return self.owner.gpa;
 }
 
+/// The Prism device and context that paint this tree, or null when the backend
+/// has none.
+/// A texture given to `Canvas.drawTexture` stays owned by the caller.
+/// The display list only borrows it for the frame.
+/// The caller can free it after the `render()` call that drew it returns.
+/// The backend assumes `submit` is synchronous and uses no fence.
+/// Work submitted on the device before the widget paints is finished before
+/// the backend samples the texture.
+pub fn renderDevice(self: *const BuildContext) ?BuildOwner.RenderDevice {
+    return self.owner.render_device;
+}
+
+/// Ask the window to enter or leave fullscreen. The window applies it after the
+/// next build. A backend with no window ignores it.
+pub fn setFullscreen(self: *BuildContext, on: bool) void {
+    self.owner.fullscreen_request = on;
+}
+
 /// Copy a slice into the scratch arena and return a stable slice. On OOM:
 /// record a fault and return an empty slice (the tree is discarded on fault).
 pub fn newSlice(self: *BuildContext, comptime T: type, items: []const T) []T {
@@ -110,4 +128,40 @@ test "two owners under OOM get two sentinels, each zeroed again" {
     try std.testing.expect(@intFromPtr(pa) != @intFromPtr(pb));
     pa.* = 7;
     try std.testing.expectEqual(@as(u32, 0), a.new(@as(u32, 3)).*);
+}
+
+test "a default owner has no render device" {
+    var fault_sink = FaultSink{};
+    var owner = testOwner(std.testing.allocator, &fault_sink);
+    defer owner.deinit();
+    const b = BuildContext{ .arena = std.testing.allocator, .owner = &owner };
+    try std.testing.expect(owner.render_device == null);
+    try std.testing.expect(b.renderDevice() == null);
+}
+
+test "renderDevice returns the handle set on the owner and a texture can be made on it" {
+    const prism = @import("prism");
+    const sel = prism.drivers.createBestDevice(std.testing.allocator, std.testing.io) orelse return error.SkipZigTest;
+    defer sel.device.deinit();
+    const ctx = try sel.device.createContext();
+    defer ctx.deinit();
+
+    var fault_sink = FaultSink{};
+    var owner = testOwner(std.testing.allocator, &fault_sink);
+    defer owner.deinit();
+    owner.render_device = .{ .device_ptr = &sel.device, .context_ptr = &ctx };
+    const b = BuildContext{ .arena = std.testing.allocator, .owner = &owner };
+
+    const got = b.renderDevice().?;
+    const device = got.device(prism);
+    try std.testing.expectEqual(sel.device.ptr, device.ptr);
+    try std.testing.expectEqual(ctx.ptr, got.context(prism).ptr);
+
+    const tex = try device.createResource(.{ .image = .{
+        .width = 4,
+        .height = 4,
+        .format = .rgba8_unorm,
+        .usage = .{ .sampled = true },
+    } });
+    device.destroyResource(tex);
 }

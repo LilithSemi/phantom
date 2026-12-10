@@ -14,8 +14,12 @@ pub const PointerEvent = struct {
 /// cannot close over state; the installing render object passes itself as ctx.
 pub const PointerHandlers = struct {
     ctx: *anyopaque,
+    /// Request mouse press and drag events on hosts that otherwise send taps.
+    captures_drag: bool = false,
     on_down: ?*const fn (ctx: *anyopaque, ev: PointerEvent) void = null,
     on_up: ?*const fn (ctx: *anyopaque, ev: PointerEvent) void = null,
+    on_cancel: ?*const fn (ctx: *anyopaque) void = null,
+    on_context_menu: ?*const fn (ctx: *anyopaque, point: geom.PhysicalOffset) bool = null,
     on_move: ?*const fn (ctx: *anyopaque, ev: PointerEvent) void = null,
     on_enter: ?*const fn (ctx: *anyopaque, ev: PointerEvent) void = null,
     on_leave: ?*const fn (ctx: *anyopaque, ev: PointerEvent) void = null,

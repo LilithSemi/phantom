@@ -24,25 +24,39 @@ const RenderFocus = struct {
     handlers: FocusHandlers,
     /// The copy of the config's id that `handlers.id` points at.
     id: phantom.focus.OwnedId = .{},
+    semantics_text: []u8 = &.{},
+    tab_entry_id: ?*const fn (*anyopaque) ?[]const u8 = null,
     // User callbacks + ctx captured from the widget config.
     on_key: ?*const fn (*anyopaque, input.KeyEvent) bool,
+    on_escape: ?*const fn (*anyopaque) void = null,
     on_text_input: ?*const fn (*anyopaque, input.TextInputEvent) bool,
     on_focus_change: ?*const fn (*anyopaque, bool) void,
     user_ctx: *anyopaque,
     autofocus: bool = false,
+    enabled: bool = true,
+    outline: ?Focus.Outline = null,
+    focused: bool = false,
+    scale: f32 = 1,
 
     fn layoutFn(base: *RenderObject, c: layout.BoxConstraints) geom.PhysicalSize {
         const self: *RenderFocus = @fieldParentPtr("base", base);
+        self.scale = c.scale;
         if (self.child) |ch| return ch.layout(c);
         return c.constrain(geom.PhysicalSize.zero);
     }
     fn paintFn(base: *RenderObject, cv: *Canvas, offset: geom.PhysicalOffset) anyerror!void {
         const self: *RenderFocus = @fieldParentPtr("base", base);
         if (self.child) |ch| try ch.paint(cv, offset);
+        if (self.enabled and self.focused) {
+            if (self.outline) |outline| {
+                try cv.strokeRRect(geom.PhysicalRect.fromOriginSize(offset, base.size), outline.radius * self.scale, outline.width * self.scale, outline.color);
+            }
+        }
     }
     fn destroyFn(base: *RenderObject, gpa: std.mem.Allocator) void {
         const self: *RenderFocus = @fieldParentPtr("base", base);
         self.id.deinit(gpa);
+        gpa.free(self.semantics_text);
         gpa.destroy(self);
     }
     fn adopt(base: *RenderObject, child: ?*RenderObject) void {
@@ -52,6 +66,12 @@ const RenderFocus = struct {
     // Thunks routing the installed handlers to the user callbacks.
     fn keyThunk(ctx: *anyopaque, ev: input.KeyEvent) bool {
         const self: *RenderFocus = @ptrCast(@alignCast(ctx));
+        if (ev.keysym == .escape and ev.action != .release) {
+            if (self.on_escape) |close| {
+                close(self.user_ctx);
+                return true;
+            }
+        }
         if (self.on_key) |f| return f(self.user_ctx, ev);
         return false;
     }
@@ -62,12 +82,34 @@ const RenderFocus = struct {
     }
     fn focusChangeThunk(ctx: *anyopaque, focused: bool) void {
         const self: *RenderFocus = @ptrCast(@alignCast(ctx));
+        self.focused = focused;
         if (self.on_focus_change) |f| f(self.user_ctx, focused);
+    }
+    fn available(ctx: *anyopaque) bool {
+        const self: *RenderFocus = @ptrCast(@alignCast(ctx));
+        return self.enabled;
+    }
+
+    fn tabEntryId(ctx: *anyopaque) ?[]const u8 {
+        const self: *RenderFocus = @ptrCast(@alignCast(ctx));
+        return self.tab_entry_id.?(self.user_ctx);
     }
 };
 
 pub const Focus = struct {
+    pub const Outline = struct { color: geom.Color, radius: f32, width: f32 };
+
     child: Widget,
+    outline: ?Outline = null,
+    /// Constrain traversal to this subtree while it is the topmost modal.
+    modal: bool = false,
+    /// Optional accessibility properties. Referenced strings must live until
+    /// the next update or unmount.
+    semantics: ?phantom.semantics.Properties = null,
+    /// Whether this node can be selected by focus traversal or by id.
+    enabled: bool = true,
+    /// Accept explicit focus requests without adding a Tab stop.
+    programmatic_only: bool = false,
     accepts_text_input: bool = false,
     /// Requests focus when this widget first mounts, or when this property
     /// changes from false to true. It does not reassert focus on every rebuild.
@@ -75,6 +117,7 @@ pub const Focus = struct {
     /// Return true when the key was used. An unused key falls through to the focus
     /// traversal rules, which is how Tab keeps working inside a focusable widget.
     on_key: ?*const fn (ctx: *anyopaque, ev: input.KeyEvent) bool = null,
+    on_escape: ?*const fn (*anyopaque) void = null,
     on_text_input: ?*const fn (ctx: *anyopaque, ev: input.TextInputEvent) bool = null,
     on_focus_change: ?*const fn (ctx: *anyopaque, focused: bool) void = null,
     ctx: *anyopaque = undefined,
@@ -83,28 +126,71 @@ pub const Focus = struct {
     /// build it in the frame arena. Keep it unique inside one tree: the first node
     /// in tree order answers to a name two nodes share.
     id: ?[]const u8 = null,
+    /// Treat all focusable descendants as a single Tab stop.
+    tab_group: bool = false,
+    /// Prefer this descendant when entering the group by Tab.
+    tab_entry_id: ?*const fn (*anyopaque) ?[]const u8 = null,
 
     const vtable = Widget.VTable{ .mount = mount, .update = update };
     pub fn widget(self: *const Focus) Widget {
         return .{ .ptr = self, .vtable = &vtable };
     }
 
+    fn installSemantics(ro: *RenderFocus, config: ?phantom.semantics.Properties) !void {
+        var properties = config;
+        var storage: []u8 = &.{};
+        if (properties) |*p| {
+            var unused: []const u8 = "";
+            const strings = [_]*[]const u8{
+                &p.name,                                        &p.description, &p.error_message, &p.value,
+                if (p.range) |*range| &range.text else &unused,
+            };
+            var length: usize = 0;
+            for (strings) |string| length = try std.math.add(usize, length, string.len);
+            storage = try ro.gpa.alloc(u8, length);
+            var remaining = storage;
+            for (strings) |string| {
+                const text = remaining[0..string.len];
+                @memcpy(text, string.*);
+                remaining = remaining[string.len..];
+                string.* = text;
+            }
+        }
+        ro.gpa.free(ro.semantics_text);
+        ro.semantics_text = storage;
+        ro.base.semantics = properties;
+    }
+
     fn install(ro: *RenderFocus, self: *const Focus) !void {
-        const request_autofocus = self.autofocus and !ro.autofocus;
-        const pending_autofocus = ro.handlers.autofocus_pending or request_autofocus;
-        ro.autofocus = self.autofocus;
+        try installSemantics(ro, self.semantics);
+        try ro.id.set(ro.gpa, self.id);
+        const autofocus = self.autofocus and self.enabled;
+        const request_autofocus = autofocus and !ro.autofocus;
+        const pending_autofocus = self.enabled and (ro.handlers.autofocus_pending or request_autofocus);
+        ro.autofocus = autofocus;
+        ro.enabled = self.enabled;
+        ro.outline = self.outline;
         ro.on_key = self.on_key;
+        ro.on_escape = self.on_escape;
         ro.on_text_input = self.on_text_input;
         ro.on_focus_change = self.on_focus_change;
         ro.user_ctx = self.ctx;
-        try ro.id.set(ro.gpa, self.id);
+        ro.tab_entry_id = self.tab_entry_id;
         ro.handlers = .{
             .ctx = ro,
-            .accepts_text_input = self.accepts_text_input,
+            .modal = self.modal,
+            .sequential = !self.programmatic_only,
+            .programmatic = self.programmatic_only,
+            .tab_group = self.tab_group,
+            .tab_last = if (self.tab_group) ro.handlers.tab_last else null,
+            .tab_entry_id = if (self.tab_entry_id != null) RenderFocus.tabEntryId else null,
+            .modal_return = ro.handlers.modal_return,
+            .accepts_text_input = self.accepts_text_input and self.enabled,
             .autofocus_pending = pending_autofocus,
-            .on_key = if (self.on_key != null) RenderFocus.keyThunk else null,
+            .on_key = if (self.on_key != null or self.on_escape != null) RenderFocus.keyThunk else null,
             .on_text_input = if (self.on_text_input != null) RenderFocus.textInputThunk else null,
-            .on_focus_change = if (self.on_focus_change != null) RenderFocus.focusChangeThunk else null,
+            .on_focus_change = RenderFocus.focusChangeThunk,
+            .available = RenderFocus.available,
             .id = ro.id.text,
             .node = &ro.base,
         };
@@ -117,12 +203,11 @@ pub const Focus = struct {
         const ro = try gpa.create(RenderFocus);
         ro.* = .{ .base = .{ .layoutFn = RenderFocus.layoutFn, .paintFn = RenderFocus.paintFn, .destroyFn = RenderFocus.destroyFn, .adoptChildFn = RenderFocus.adopt }, .gpa = gpa, .handlers = .{ .ctx = undefined }, .on_key = null, .on_text_input = null, .on_focus_change = null, .user_ctx = undefined };
         install(ro, self) catch |e| {
-            gpa.destroy(ro);
+            ro.base.destroy(gpa);
             return e;
         };
         const el = gpa.create(Element) catch |e| {
-            ro.id.deinit(gpa);
-            gpa.destroy(ro);
+            ro.base.destroy(gpa);
             return e;
         };
         el.* = .{ .owner = bctx.owner, .parent = parent, .vtable = &vtable, .type_name = @typeName(Focus), .render_object = &ro.base, .depth = phantom.widget.depthOf(parent) };
@@ -346,4 +431,22 @@ test "unmounting a focused Focus widget removes it from the manager" {
     h.deinit();
     try std.testing.expect(mgr.current == null);
     try std.testing.expectEqual(@as(usize, 0), mgr.order.items.len);
+}
+
+test "Focus owns semantic text after the build memory is reused" {
+    const box = phantom.ColoredBox{ .color = .{} };
+    var label = "A row".*;
+    var detail = "Description".*;
+    const widget = Focus{
+        .semantics = .{ .role = .group, .name = &label, .description = &detail },
+        .child = box.widget(),
+    };
+    var h = try testing.mount(std.testing.allocator, widget.widget());
+    defer h.deinit();
+    @memset(&label, 'x');
+    @memset(&detail, 'x');
+    const nodes = try phantom.semantics.collect(h.gpa, h.root, h.focus);
+    defer h.gpa.free(nodes);
+    try std.testing.expectEqualStrings("A row", nodes[0].properties.name);
+    try std.testing.expectEqualStrings("Description", nodes[0].properties.description);
 }

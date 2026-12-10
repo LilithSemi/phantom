@@ -114,6 +114,8 @@ pub const DomOps = struct {
     /// when the browser refuses the URL.
     open_event_source: ?*const fn (ctx: *anyopaque, id: u32, url: []const u8, types: []const u8) bool = null,
     close_event_source: ?*const fn (ctx: *anyopaque, id: u32) void = null,
+    /// Sets the title of the page.
+    set_title: ?*const fn (ctx: *anyopaque, title: []const u8) void = null,
     read_setting: ?*const fn (ctx: *anyopaque, key: []const u8, buf: []u8) platform.SettingsError!?[]const u8 = null,
     write_setting: ?*const fn (ctx: *anyopaque, key: []const u8, value: []const u8) platform.SettingsError!void = null,
     remove_setting: ?*const fn (ctx: *anyopaque, key: []const u8) platform.SettingsError!void = null,
@@ -459,6 +461,11 @@ const Patch = struct {
     fn finish(self: *Patch, reset_scroll: bool) void {
         const m = self.mem orelse return;
         for (self.steps[0..m.count]) |step| {
+            // A visible exit keeps the last scroll position even when the route changes.
+            if (step.new.inert) {
+                if (step.old == null) self.ops.writeScrollOffset(step.outer, step.new.offset);
+                continue;
+            }
             var shown: ?geometry.PhysicalOffset = null;
             if (step.old) |old| {
                 if (step.new.handlers != null and old.moved != step.new.moved) {
@@ -775,9 +782,23 @@ const Walk = struct {
         if (div and findAttr(node.attrs, "data-phantom-scroll") == null) {
             self.ops.removeAttribute(h.handle, "data-phantom-scroll");
         }
+        if (findAttr(node.attrs, "data-phantom-semantic-id") != null) {
+            // A server may have rendered a different state for the same
+            // control. Remove server attributes absent from the live tree.
+            for ([_][]const u8{
+                "role",     "aria-label", "aria-describedby",   "aria-invalid",          "aria-checked", "aria-current",
+                "disabled", "tabindex",   "data-phantom-value", "data-phantom-activate",
+            }) |name| {
+                if (findAttr(node.attrs, name) == null) self.ops.removeAttribute(h.handle, name);
+            }
+        }
         // A box at the place of a server text div must lose the text.
         const leaf_div = div and node.children.len == 0;
-        if (node.text.len > 0 or leaf_div) self.ops.setTextContent(h.handle, node.text);
+        if (node.text.len > 0 or leaf_div or std.mem.eql(u8, node.tag, "textarea") or
+            findAttr(node.attrs, "aria-live") != null)
+        {
+            self.ops.setTextContent(h.handle, node.text);
+        }
         for (node.children, h.children) |child, *ch| self.restyle(child, ch, depth + 1);
     }
 
@@ -1454,9 +1475,9 @@ test "dom_calls: push_scroll creates outer+inner divs and adjusts child coords" 
     } });
     try list.append(gpa, .{ .pop_scroll = {} });
     try render(gpa, rec.ops(), list, .{ .width = 300, .height = 200 }, geometry.Color.rgb(0, 0, 0), null, null, null, false);
-    // Outer div has overflow:scroll and the viewport position/size.
-    try std.testing.expect(contains(rec.log.items, "overflow:scroll"));
-    try std.testing.expect(contains(rec.log.items, "left:0.625rem;top:1.25rem;width:6.25rem;height:3.125rem;overflow:scroll"));
+    // Outer div has overflow-x:hidden;overflow-y:scroll and the viewport position/size.
+    try std.testing.expect(contains(rec.log.items, "overflow-x:hidden;overflow-y:scroll"));
+    try std.testing.expect(contains(rec.log.items, "left:0.625rem;top:1.25rem;width:6.25rem;height:3.125rem;overflow-x:hidden;overflow-y:scroll"));
     // Inner div has position:relative and the content size.
     try std.testing.expect(contains(rec.log.items, "position:relative;width:6.25rem;height:18.75rem"));
     // The rrect is appended to the inner div with adjusted coords: left=0 (10-10), top=100 (120-20).
@@ -2115,7 +2136,7 @@ test "dom_calls: a host with no scroll offset hooks still renders a scroll regio
     try render(gpa, ops, list, .{ .width = 200, .height = 100 }, geometry.Color.rgb(0, 0, 0), null, &mem, null, false);
 
     // The region still builds normally.
-    try std.testing.expect(contains(rec.log.items, "overflow:scroll"));
+    try std.testing.expect(contains(rec.log.items, "overflow-x:hidden;overflow-y:scroll"));
     // Neither hook exists, so neither is ever called.
     try std.testing.expect(!contains(rec.log.items, "readScrollOffset("));
     try std.testing.expect(!contains(rec.log.items, "writeScrollOffset("));
@@ -3027,4 +3048,55 @@ test "dom_calls: a clip adopted at a server scroll region loses the region mark"
     try std.testing.expectEqual(@as(usize, 0), countLines(rec.log.items, "setAttribute(102,data-phantom-scroll"));
     try std.testing.expectEqual(@as(usize, 0), countLines(rec.log.items, "createElement"));
     try std.testing.expectEqual(@as(usize, 0), rec.misuse);
+}
+
+test "dom_calls: a gradient rrect adds its rule and sets no background on the element" {
+    const gpa = std.testing.allocator;
+    var rec = Recorder{ .gpa = gpa };
+    defer rec.deinit();
+    var list = display_list.DisplayList{};
+    defer list.deinit(gpa);
+    const stops = [_]display_list.GradientStop{
+        .{ .offset = 0, .color = geometry.Color.rgb(1, 1, 1) },
+        .{ .offset = 1, .color = geometry.Color.rgb(0, 0, 0) },
+    };
+    try list.append(gpa, .{ .rrect = .{
+        .rect = .{ .x = 0, .y = 0, .width = 16, .height = 16 },
+        .radius = 2,
+        .color = geometry.Color.rgb(1, 0, 0),
+        .gradient = .{ .stops = &stops },
+    } });
+    try render(gpa, rec.ops(), list, .{ .width = 100, .height = 100 }, geometry.Color.rgb(0, 0, 0), null, null, null, false);
+    const cls = classAt(rec.log.items, 0).?;
+    try std.testing.expect(std.mem.startsWith(u8, cls, "pb-"));
+    var want: [160]u8 = undefined;
+    try std.testing.expect(contains(rec.log.items, try std.fmt.bufPrint(&want, "addRule(.{s}{{background-image:linear-gradient(180deg,rgba(255,255,255,1) 0%,rgba(0,0,0,1) 100%)}})", .{cls})));
+    try std.testing.expect(contains(rec.log.items, "width:1rem;height:1rem;border-radius:0.125rem)"));
+    try std.testing.expect(!contains(rec.log.items, "rgba(255,0,0,1)"));
+    try std.testing.expect(!contains(rec.log.items, "cursor:pointer"));
+    try std.testing.expect(!contains(rec.log.items, "createElement(style)"));
+}
+
+test "dom_calls: a shadow adds its box shadow rule and comes before the surface" {
+    const gpa = std.testing.allocator;
+    var rec = Recorder{ .gpa = gpa };
+    defer rec.deinit();
+    var list = display_list.DisplayList{};
+    defer list.deinit(gpa);
+    const rect: geometry.PhysicalRect = .{ .x = 0, .y = 0, .width = 16, .height = 16 };
+    try list.append(gpa, .{ .shadow = .{
+        .rect = rect,
+        .radius = 2,
+        .offset = .{ .x = 1, .y = 2 },
+        .blur = 4,
+        .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.3 },
+    } });
+    try list.append(gpa, .{ .rrect = .{ .rect = rect, .radius = 2, .color = geometry.Color.rgb(1, 0, 0) } });
+    try render(gpa, rec.ops(), list, .{ .width = 100, .height = 100 }, geometry.Color.rgb(0, 0, 0), null, null, null, false);
+    const cls = classAt(rec.log.items, 0).?;
+    try std.testing.expect(std.mem.startsWith(u8, cls, "pb-"));
+    var want: [128]u8 = undefined;
+    try std.testing.expect(contains(rec.log.items, try std.fmt.bufPrint(&want, "addRule(.{s}{{box-shadow:0.0625rem 0.125rem 0.25rem 0 rgba(0,0,0,0.3);pointer-events:none}})", .{cls})));
+    try std.testing.expect(!contains(rec.log.items, "createElement(style)"));
+    try std.testing.expect(classAt(rec.log.items, 1) == null);
 }

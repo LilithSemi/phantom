@@ -21,7 +21,6 @@ pub const Store = struct {
         const owns_base = environ.get("XDG_CONFIG_HOME") == null;
         defer if (owns_base) gpa.free(base);
         const path = try std.fs.path.join(gpa, &.{ base, app_id, "settings.zon" });
-        errdefer gpa.free(path);
         return initPathOwned(gpa, io, path);
     }
 

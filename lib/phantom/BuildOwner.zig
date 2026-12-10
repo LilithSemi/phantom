@@ -19,6 +19,31 @@ const mono = @import("text/mono.zig");
 const http_mod = @import("http.zig");
 const BuildOwner = @This();
 
+/// Pointers to the `prism.Device` and `prism.Context` of the backend that paints
+/// a tree. They are type-erased because the web and prerender builds have no
+/// Prism module. A native caller reads them back with `device` and `context`,
+/// passing its own `prism` import. Both stay valid while the backend lives.
+/// What a mounted `PointerLock` tells the window.
+pub const PointerLockEntry = struct {
+    locked: bool,
+    ctx: *anyopaque,
+    on_relative: ?*const fn (ctx: *anyopaque, motion: input_mod.RelativeMotion) void,
+    on_lost: ?*const fn (ctx: *anyopaque) void,
+};
+
+pub const RenderDevice = struct {
+    device_ptr: *const anyopaque,
+    context_ptr: *const anyopaque,
+
+    pub fn device(self: RenderDevice, comptime prism: type) prism.Device {
+        return @as(*const prism.Device, @ptrCast(@alignCast(self.device_ptr))).*;
+    }
+
+    pub fn context(self: RenderDevice, comptime prism: type) prism.Context {
+        return @as(*const prism.Context, @ptrCast(@alignCast(self.context_ptr))).*;
+    }
+};
+
 gpa: std.mem.Allocator,
 sink: *FaultSink,
 /// The resource hub's IO handle. Defaults to std.Io.failing (a portable comptime
@@ -54,6 +79,12 @@ views: std.AutoHashMapUnmanaged(u32, *View) = .empty,
 active_view: ?u32 = null,
 /// Monotonically increasing counter used to assign unique ids to new views.
 next_view_id: u32 = 0,
+/// Monotonic within this owner so a remounted control gets a fresh identity.
+next_semantics_id: @import("semantics.zig").Id = 0,
+announcement: @import("semantics.zig").Announcement = .{},
+radio_revision: u64 = 0,
+disclosure_revision: u64 = 0,
+validation_revision: u64 = 0,
 /// The active pointer Dispatcher for this instance (set by App.run / the web
 /// mount / the test harness). Element.deinit uses it to forget the freed render
 /// object's pointer handlers so hovered/pressed can never dangle. Null when no
@@ -62,6 +93,19 @@ dispatcher: ?*input_mod.Dispatcher = null,
 /// Set by the entry point that owns a focus manager. Null when nothing routes keys,
 /// which is every backend except the terminal today.
 focus: ?*@import("focus.zig").FocusManager = null,
+popup: ?Popup = null,
+/// The device and context of the backend that paints this tree. Null on the
+/// web, the DOM, the cell terminal and in headless tests.
+render_device: ?RenderDevice = null,
+/// The texts of the mounted `WindowTitle` widgets, outermost first. The window
+/// shows the last one.
+window_titles: std.ArrayList(*const []const u8) = .empty,
+/// A fullscreen change that an app asked for and the window has not applied yet.
+fullscreen_request: ?bool = null,
+/// The mounted `PointerLock` widgets, outermost first. The last one with `locked`
+/// set owns the pointer.
+pointer_locks: std.ArrayList(*const PointerLockEntry) = .empty,
+
 /// Native nested-compositor host, type-erased to keep the portable widget core
 /// free of Wayland and Prism types.
 compositor_host: ?*anyopaque = null,
@@ -94,6 +138,10 @@ route_changed: bool = false,
 /// frame only on request, so it renders when this is set and then clears it.
 /// Backends that draw every frame ignore it.
 repaint: bool = false,
+/// Keeps copy and paste available inside a tree on hosts without a clipboard.
+clipboard_text: std.ArrayList(u8) = .empty,
+clipboard_read_pending: bool = false,
+clipboard_target: ?*@import("focus.zig").FocusHandlers = null,
 /// Made on the first `http` call on a backend with no client of its own.
 std_http: if (http_mod.std_available) ?StdHttp else void = if (http_mod.std_available) null else {},
 /// What `BuildContext.new` hands out when the arena is out of memory.
@@ -101,6 +149,15 @@ fault_sentinel: [sentinel_size]u8 align(sentinel_align) = @splat(0),
 
 pub const sentinel_size = 256;
 pub const sentinel_align = 16;
+
+pub const Popup = struct {
+    element: *@import("widget.zig").Element,
+    position: @import("geometry.zig").PhysicalOffset = .zero,
+    anchor_id: ?[]const u8 = null,
+    scale: f32,
+    dismiss: *const fn (*anyopaque) void,
+    ctx: *anyopaque,
+};
 
 const StdHttp = struct {
     inner: std.http.Client,
@@ -127,6 +184,7 @@ pub fn deinit(self: *BuildOwner) void {
         if (self.std_http) |*h| h.inner.deinit();
     }
     self.scheduler.deinit(self.gpa);
+    self.gpa.free(self.announcement.message);
     if (self.default_heading_font) |*f| f.deinit(self.gpa);
     if (self.default_body_font) |*f| f.deinit(self.gpa);
     if (self.default_body_bold_font) |*f| f.deinit(self.gpa);
@@ -138,6 +196,28 @@ pub fn deinit(self: *BuildOwner) void {
     self.views.deinit(self.gpa);
     self.dirty.deinit(self.gpa);
     self.media_dependents.deinit(self.gpa);
+    self.clipboard_text.deinit(self.gpa);
+    self.window_titles.deinit(self.gpa);
+    self.pointer_locks.deinit(self.gpa);
+}
+
+/// The mounted `PointerLock` that owns the pointer, or null when none asks for a
+/// lock.
+pub fn activePointerLock(self: *const BuildOwner) ?*const PointerLockEntry {
+    var i = self.pointer_locks.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (self.pointer_locks.items[i].locked) return self.pointer_locks.items[i];
+    }
+    return null;
+}
+
+/// The title that the innermost mounted `WindowTitle` sets, or null when none is
+/// mounted.
+pub fn windowTitle(self: *const BuildOwner) ?[]const u8 {
+    const items = self.window_titles.items;
+    if (items.len == 0) return null;
+    return items[items.len - 1].*;
 }
 
 /// Return the active view, or null if no view has been opened on this owner.
@@ -194,6 +274,7 @@ pub fn forgetPointer(self: *BuildOwner, el: *Element) void {
 /// `forgetPointer`, and exists for the same reason: a stale pointer in the focus
 /// order would be dereferenced by the next key.
 pub fn forgetFocus(self: *BuildOwner, h: *@import("focus.zig").FocusHandlers) void {
+    if (self.clipboard_target == h) self.clipboard_target = null;
     if (self.focus) |f| f.forget(h);
 }
 

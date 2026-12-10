@@ -167,7 +167,7 @@ pub const Harness = struct {
         const ro = self.root.renderObject() orelse return error.NoRootRenderObject;
         const physical = self.viewport.toPhysical(self.dpr);
         _ = ro.layout(phantom.BoxConstraints.tightScaled(physical, self.dpr));
-        try ro.paint(&self.canvas, phantom.PhysicalOffset.zero);
+        try self.focus.paintWithPopup(ro, &self.canvas, self.owner.popup);
         if (self.strict and !self.sink.ok()) return error.PhantomFault;
     }
 
@@ -259,7 +259,16 @@ pub const Harness = struct {
     pub fn rasterize(self: *Harness) !Raster {
         try prism_backend.requireRaster(self.gpa, std.testing.io);
         const sel = prism.drivers.createBestDevice(self.gpa, std.testing.io) orelse return error.NoPrismDevice;
-        const dev = sel.device;
+        return self.rasterizeOn(sel.device, false);
+    }
+
+    /// Rasterize using a specific Prism driver for reproducible captures.
+    pub fn rasterizeWithDriver(self: *Harness, io: std.Io, name: []const u8, flip_y: bool) !Raster {
+        const driver = prism.drivers.select(name, io) orelse return error.NoPrismDevice;
+        return self.rasterizeOn(try driver.createDevice(self.gpa, io), flip_y);
+    }
+
+    fn rasterizeOn(self: *Harness, dev: prism.Device, flip_y: bool) !Raster {
         // Ownership transfers to the returned Raster on success; on any error below,
         // free the device (and target once created) here so tests do not leak.
         errdefer dev.deinit();
@@ -272,6 +281,7 @@ pub const Harness = struct {
         defer ctx.deinit();
         var backend = try prism_backend.PrismBackend.init(dev, self.gpa);
         defer backend.deinit();
+        backend.flip_y = flip_y;
         try backend.render(ctx, target, physical, self.canvas.list, phantom.ColorScheme.tokyoNight().bg);
         const px = try dev.mapResource(target);
         return .{ .gpa = self.gpa, .device = dev, .target = target, .pixels = px, .width = w, .height = h };
@@ -755,10 +765,9 @@ test "Tier 2: tapping a Button increments a stateful counter" {
     try std.testing.expectEqual(@as(u32, 1), state.count);
 }
 
-test "primary Button display list: filled blue rounded rect painted behind label" {
-    // Assert that a primary Button produces a filled (stroke_width == 0) rrect with
-    // the theme accent-blue color (#7aa2f7 ~ r=0.478 g=0.635 b=0.969) as its first
-    // display-list primitive. This is the T5 golden: brand color baked into the paint.
+test "primary Button display list: filled primary rounded rect painted behind label" {
+    // A primary Button produces a filled (stroke_width == 0) rrect in the primary
+    // role as its first display-list primitive.
     const gpa = std.testing.allocator;
     var font = try phantom.text.Font.load(gpa, phantom.text.builtin.neuropol_bytes);
     defer font.deinit(gpa);
@@ -777,19 +786,11 @@ test "primary Button display list: filled blue rounded rect painted behind label
     const rr = prims[0].rrect;
     // stroke_width == 0: filled, not a border ring
     try std.testing.expectEqual(@as(f32, 0), rr.stroke_width);
-    // blue #7aa2f7 ~ r=122/255 g=162/255 b=247/255
-    try std.testing.expectApproxEqAbs(@as(f32, 122.0 / 255.0), rr.color.r, 0.015);
-    try std.testing.expectApproxEqAbs(@as(f32, 162.0 / 255.0), rr.color.g, 0.015);
-    try std.testing.expectApproxEqAbs(@as(f32, 247.0 / 255.0), rr.color.b, 0.015);
+    const primary = phantom.theme.defaultTheme(t.owner).color(.primary);
+    try std.testing.expectApproxEqAbs(primary.r, rr.color.r, 0.015);
+    try std.testing.expectApproxEqAbs(primary.g, rr.color.g, 0.015);
+    try std.testing.expectApproxEqAbs(primary.b, rr.color.b, 0.015);
 }
-
-// Helpers for hover/press color assertions.
-// blue = #7aa2f7, black = {0,0,0,1}
-// hover = mix(blue, black, 0.1) means each channel = blue_ch * 0.9
-// pressed = mix(blue, black, 0.2) means each channel = blue_ch * 0.8
-const theme_blue = phantom.theme.hex("#7aa2f7");
-const theme_bg = phantom.theme.hex("#1a1b26");
-const black_color = phantom.Color{ .r = 0, .g = 0, .b = 0, .a = 1 };
 
 fn approxEq(a: f32, b: f32) bool {
     const diff = if (a > b) a - b else b - a;
@@ -797,7 +798,7 @@ fn approxEq(a: f32, b: f32) bool {
 }
 
 test "Harness.moveAt: primary Button hover and press change the display-list rrect color" {
-    // Mount a primary Button with a Text child. After pump the base color is theme blue.
+    // Mount a primary Button with a Text child. After pump the base color is the primary role.
     // moveAt into the button center -> rrect color flips to hover color.
     // Dispatcher.down -> pressed color. Dispatcher.up -> back to hover (still inside).
     // moveAt outside -> leave -> base color.
@@ -810,13 +811,16 @@ test "Harness.moveAt: primary Button hover and press change the display-list rre
     defer t.deinit();
     t.viewport = .{ .width = 200, .height = 100 };
     try t.pump();
+    const theme = phantom.theme.defaultTheme(t.owner);
+    const base = theme.color(.primary);
+    const on = theme.color(.on_primary);
 
-    // Base color == theme blue
+    // Base color is the primary role
     {
         const rr = t.canvas.list.primitives.items[0].rrect;
-        try std.testing.expect(approxEq(rr.color.r, theme_blue.r));
-        try std.testing.expect(approxEq(rr.color.g, theme_blue.g));
-        try std.testing.expect(approxEq(rr.color.b, theme_blue.b));
+        try std.testing.expect(approxEq(rr.color.r, base.r));
+        try std.testing.expect(approxEq(rr.color.g, base.g));
+        try std.testing.expect(approxEq(rr.color.b, base.b));
     }
 
     // Find the button render object center (it fills the viewport after Padding).
@@ -825,24 +829,24 @@ test "Harness.moveAt: primary Button hover and press change the display-list rre
     const cy = btn_ro.origin.y + btn_ro.size.height * 0.5;
     const center = phantom.PhysicalOffset{ .x = cx, .y = cy };
 
-    // moveAt center -> hover color = mix(blue, black, 0.1)
+    // moveAt center -> hover state layer
     try t.moveAt(center);
     {
         const rr = t.canvas.list.primitives.items[0].rrect;
-        const expected_hover = phantom.geometry.Color.mix(theme_blue, black_color, 0.1);
+        const expected_hover = phantom.theme.stateFill(base, on, .{ .hovered = true });
         try std.testing.expect(approxEq(rr.color.r, expected_hover.r));
         try std.testing.expect(approxEq(rr.color.g, expected_hover.g));
         try std.testing.expect(approxEq(rr.color.b, expected_hover.b));
         // hover color must differ from base
-        try std.testing.expect(!approxEq(rr.color.r, theme_blue.r) or !approxEq(rr.color.g, theme_blue.g));
+        try std.testing.expect(!approxEq(rr.color.r, base.r) or !approxEq(rr.color.g, base.g));
     }
 
-    // Press (down) -> pressed color = mix(blue, black, 0.2)
+    // Press (down) -> pressed state layer
     t.dispatcher.down(t.root, center);
     try t.pump();
     {
         const rr = t.canvas.list.primitives.items[0].rrect;
-        const expected_pressed = phantom.geometry.Color.mix(theme_blue, black_color, 0.2);
+        const expected_pressed = phantom.theme.stateFill(base, on, .{ .pressed = true });
         try std.testing.expect(approxEq(rr.color.r, expected_pressed.r));
         try std.testing.expect(approxEq(rr.color.g, expected_pressed.g));
         try std.testing.expect(approxEq(rr.color.b, expected_pressed.b));
@@ -853,7 +857,7 @@ test "Harness.moveAt: primary Button hover and press change the display-list rre
     try t.pump();
     {
         const rr = t.canvas.list.primitives.items[0].rrect;
-        const expected_hover = phantom.geometry.Color.mix(theme_blue, black_color, 0.1);
+        const expected_hover = phantom.theme.stateFill(base, on, .{ .hovered = true });
         try std.testing.expect(approxEq(rr.color.r, expected_hover.r));
         try std.testing.expect(approxEq(rr.color.g, expected_hover.g));
         try std.testing.expect(approxEq(rr.color.b, expected_hover.b));
@@ -863,9 +867,9 @@ test "Harness.moveAt: primary Button hover and press change the display-list rre
     try t.moveAt(.{ .x = -10, .y = -10 });
     {
         const rr = t.canvas.list.primitives.items[0].rrect;
-        try std.testing.expect(approxEq(rr.color.r, theme_blue.r));
-        try std.testing.expect(approxEq(rr.color.g, theme_blue.g));
-        try std.testing.expect(approxEq(rr.color.b, theme_blue.b));
+        try std.testing.expect(approxEq(rr.color.r, base.r));
+        try std.testing.expect(approxEq(rr.color.g, base.g));
+        try std.testing.expect(approxEq(rr.color.b, base.b));
     }
 }
 
@@ -893,8 +897,8 @@ test "Harness.moveAt: disabled Button ignores hover and tap does not fire on_tap
     t.viewport = .{ .width = 200, .height = 100 };
     try t.pump();
 
-    // Compute disabled color: mix(blue, bg, 0.6)
-    const expected_disabled = phantom.geometry.Color.mix(theme_blue, theme_bg, 0.6);
+    const on_surface = phantom.theme.defaultTheme(t.owner).color(.on_surface);
+    const expected_disabled = phantom.theme.stateFill(on_surface, on_surface, .{ .disabled = true });
 
     // Disabled color on base pump
     {
@@ -902,6 +906,7 @@ test "Harness.moveAt: disabled Button ignores hover and tap does not fire on_tap
         try std.testing.expect(approxEq(rr.color.r, expected_disabled.r));
         try std.testing.expect(approxEq(rr.color.g, expected_disabled.g));
         try std.testing.expect(approxEq(rr.color.b, expected_disabled.b));
+        try std.testing.expectEqual(expected_disabled.a, rr.color.a);
     }
 
     // moveAt center: color must not change (no handlers installed)
@@ -912,6 +917,7 @@ test "Harness.moveAt: disabled Button ignores hover and tap does not fire on_tap
         try std.testing.expect(approxEq(rr.color.r, expected_disabled.r));
         try std.testing.expect(approxEq(rr.color.g, expected_disabled.g));
         try std.testing.expect(approxEq(rr.color.b, expected_disabled.b));
+        try std.testing.expectEqual(expected_disabled.a, rr.color.a);
     }
 
     // tapAt center: on_tap must NOT fire
@@ -1428,4 +1434,108 @@ test "a Button with no name is still focusable by traversal, just not by name" {
     // Reached by traversal, and answering to no name.
     try std.testing.expect(h.focus.currentNode() != null);
     try std.testing.expect(h.focus.focusedId() == null);
+}
+
+test "Tier 2: a two stop gradient runs from edge to edge and corners round only where asked" {
+    const gpa = std.testing.allocator;
+    var t = try mount(gpa, (phantom.ColoredBox{ .color = phantom.Color.rgb(0, 0, 0) }).widget());
+    defer t.deinit();
+    t.viewport = .{ .width = 200, .height = 200 };
+    try t.pump();
+
+    const red = phantom.Color.rgb(1, 0, 0);
+    const blue = phantom.Color.rgb(0, 0, 1);
+    const green = phantom.Color.rgb(0, 1, 0);
+    const stops = [_]phantom.display_list.GradientStop{
+        .{ .offset = 0, .color = red },
+        .{ .offset = 1, .color = blue },
+    };
+    try t.canvas.fillRRectGradient(.{ .x = 10, .y = 10, .width = 80, .height = 180 }, 0, .{ .angle = 180, .stops = &stops });
+    try t.canvas.fillRRectGradient(.{ .x = 110, .y = 110, .width = 80, .height = 80 }, 0, .{ .angle = 90, .stops = &stops });
+    try t.canvas.fillRRectCorners(.{ .x = 110, .y = 10, .width = 80, .height = 80 }, .{ .tl = 0, .tr = 0, .br = 40, .bl = 0 }, green);
+
+    var r = try t.rasterize();
+    defer r.deinit();
+    // The target reads back with its rows inverted, see the image orientation golden.
+    const row = struct {
+        fn of(y: u32) u32 {
+            return 199 - y;
+        }
+    }.of;
+    const tol: u8 = 24;
+    try r.expectPixel(50, row(11), red, tol);
+    try r.expectPixel(50, row(188), blue, tol);
+    try r.expectPixel(50, row(100), phantom.Color.mix(red, blue, 0.5), tol);
+    try r.expectPixel(111, row(150), red, tol);
+    try r.expectPixel(188, row(150), blue, tol);
+    try r.expectPixel(111, row(11), green, tol);
+    try r.expectPixel(188, row(88), phantom.Color.rgb(0, 0, 0), tol);
+    try r.expectPixel(150, row(50), green, tol);
+}
+
+test "Tier 2: a shadow darkens below its rect, not far above, and the surface covers its interior" {
+    const gpa = std.testing.allocator;
+    const white = phantom.Color.rgb(1, 1, 1);
+    var t = try mount(gpa, (phantom.ColoredBox{ .color = white }).widget());
+    defer t.deinit();
+    t.viewport = .{ .width = 200, .height = 200 };
+    try t.pump();
+
+    const surface = phantom.Color.rgb(0, 0.5, 1);
+    const rect: phantom.PhysicalRect = .{ .x = 50, .y = 50, .width = 100, .height = 60 };
+    try t.canvas.drawShadow(.{
+        .rect = rect,
+        .radius = 8,
+        .offset = .{ .x = 0, .y = 4 },
+        .blur = 8,
+        .color = phantom.Color.rgb(0, 0, 0),
+    });
+    try t.canvas.fillRRect(rect, 8, surface);
+
+    var r = try t.rasterize();
+    defer r.deinit();
+    // The target reads back with its rows inverted, see the image orientation golden.
+    const at = struct {
+        fn red(raster: *const Raster, x: u32, y: u32) u8 {
+            return raster.pixels[((199 - y) * raster.width + x) * 4];
+        }
+    }.red;
+    // The shadow rect ends at y 114, where its coverage is one half.
+    try std.testing.expect(at(&r, 100, 112) < 200);
+    try std.testing.expect(at(&r, 100, 112) > 0);
+    try std.testing.expect(at(&r, 100, 114) < at(&r, 100, 118));
+    // Above the rect, past the shadow edge at y = 50 + 4 - 8, the background stays white.
+    try std.testing.expectEqual(@as(u8, 255), at(&r, 100, 40));
+    try std.testing.expectEqual(@as(u8, 255), at(&r, 100, 140));
+    try r.expectPixel(100, 199 - 80, surface, 1);
+}
+
+test "Tier 2: a shadow with no surface on top leaves the surface rect clear and darkens outside it" {
+    const gpa = std.testing.allocator;
+    const white = phantom.Color.rgb(1, 1, 1);
+    var t = try mount(gpa, (phantom.ColoredBox{ .color = white }).widget());
+    defer t.deinit();
+    t.viewport = .{ .width = 200, .height = 200 };
+    try t.pump();
+
+    try t.canvas.drawShadow(.{
+        .rect = .{ .x = 50, .y = 50, .width = 100, .height = 60 },
+        .radius = 8,
+        .offset = .{ .x = 0, .y = 4 },
+        .blur = 8,
+        .spread = 2,
+        .color = phantom.Color.rgb(0, 0, 0),
+    });
+
+    var r = try t.rasterize();
+    defer r.deinit();
+    const at = struct {
+        fn red(raster: *const Raster, x: u32, y: u32) u8 {
+            return raster.pixels[((199 - y) * raster.width + x) * 4];
+        }
+    }.red;
+    try std.testing.expectEqual(@as(u8, 255), at(&r, 100, 80));
+    try std.testing.expectEqual(@as(u8, 255), at(&r, 60, 100));
+    try std.testing.expect(at(&r, 100, 112) < 200);
+    try std.testing.expect(at(&r, 151, 80) < 255);
 }

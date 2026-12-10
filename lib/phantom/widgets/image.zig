@@ -19,6 +19,8 @@ const RenderImage = struct {
     /// intrinsic decoded dimensions does not collapse the on-screen size.
     logical_w: f32,
     logical_h: f32,
+    fit: Image.Fit = .fill,
+    cache: ?*Image.Cache = null,
 
     fn layoutFn(base: *RenderObject, c: layout.BoxConstraints) geom.PhysicalSize {
         const self: *RenderImage = @fieldParentPtr("base", base);
@@ -32,9 +34,19 @@ const RenderImage = struct {
 
     fn paintFn(base: *RenderObject, cv: *Canvas, offset: geom.PhysicalOffset) anyerror!void {
         const self: *RenderImage = @fieldParentPtr("base", base);
+        var rect = geom.PhysicalRect.fromOriginSize(offset, base.size);
+        if (self.fit == .contain and self.logical_w > 0 and self.logical_h > 0) {
+            const factor = @min(rect.width / self.logical_w, rect.height / self.logical_h);
+            const width = self.logical_w * factor;
+            const height = self.logical_h * factor;
+            rect.x += (rect.width - width) / 2;
+            rect.y += (rect.height - height) / 2;
+            rect.width = width;
+            rect.height = height;
+        }
         try cv.drawImage(.{
             .image = self.img_handle,
-            .rect = geom.PhysicalRect.fromOriginSize(offset, base.size),
+            .rect = rect,
             .opacity = 1,
         });
     }
@@ -55,12 +67,18 @@ const RenderImage = struct {
 /// texture path is used when RGBA is available (decoder slice 2+). The widget
 /// must not crash when rgba is null (native v1 no-op).
 pub const Image = struct {
+    pub const Fit = enum { fill, contain };
+    pub const Cache = image_mod.Cache;
+
     /// Encoded image bytes (e.g. @embedFile("logo.png")).
     bytes: []const u8,
     /// Logical width in units. Converted to physical via BoxConstraints.scale.
     width: f32,
     /// Logical height in units. Converted to physical via BoxConstraints.scale.
     height: f32,
+    /// Preserve the aspect ratio of width and height within the allocated box.
+    fit: Fit = .fill,
+    cache: ?*Cache = null,
 
     const vtable = Widget.VTable{ .mount = mount, .update = update };
 
@@ -84,6 +102,8 @@ pub const Image = struct {
         );
 
         const ro = try gpa.create(RenderImage);
+        if (self.cache) |cache| handle.cache_id = cache.get();
+
         // Free ro if el alloc below fails. handle's errdefer also fires but that
         // is correct - the two errdefers target different allocations.
         errdefer gpa.destroy(ro);
@@ -97,6 +117,8 @@ pub const Image = struct {
             .img_handle = handle,
             .logical_w = self.width,
             .logical_h = self.height,
+            .fit = self.fit,
+            .cache = self.cache,
         };
 
         const el = try gpa.create(Element);
@@ -117,6 +139,7 @@ pub const Image = struct {
         // Refresh the widget's requested display size from the new config.
         ro.logical_w = self.width;
         ro.logical_h = self.height;
+        ro.fit = self.fit;
 
         // A parent rebuild also updates every same-type child. Keep the decoded pixels
         // when this is still the same encoded image: resetting the handle here used to
@@ -124,7 +147,8 @@ pub const Image = struct {
         // wallpaper, for example, leaked the wallpaper once per tick).
         const same_bytes = ro.img_handle.bytes.ptr == self.bytes.ptr and
             ro.img_handle.bytes.len == self.bytes.len;
-        if (same_bytes) return;
+        if (same_bytes and ro.cache == self.cache) return;
+        ro.cache = self.cache;
 
         // The source really changed, so release the CPU-side decode before replacing
         // the stable handle. fromBytes assigns a fresh texture-cache identity.
@@ -134,6 +158,7 @@ pub const Image = struct {
             @intFromFloat(self.width),
             @intFromFloat(self.height),
         );
+        if (self.cache) |cache| ro.img_handle.cache_id = cache.get();
     }
 };
 
@@ -171,6 +196,22 @@ test "Image mounts, lays out at 32x32, and emits one image primitive" {
     // The owned handle detected PNG format.
     const handle: *image_mod.Image = @ptrCast(@alignCast(prim.image));
     try std.testing.expectEqual(image_mod.Image.Format.png, handle.format);
+
+    img.fit = .contain;
+    try img.widget().update(el, &bctx);
+    _ = el.renderObject().?.layout(layout.BoxConstraints.tight(.{ .width = 40, .height = 20 }));
+    canvas.clear();
+    try el.renderObject().?.paint(&canvas, geom.PhysicalOffset.zero);
+    const contained = canvas.list.primitives.items[0].image.rect;
+    try std.testing.expectEqual(geom.PhysicalRect{ .x = 10, .y = 0, .width = 20, .height = 20 }, contained);
+
+    var cache: Image.Cache = .{};
+    img.cache = &cache;
+    try img.widget().update(el, &bctx);
+    const remounted = try img.widget().mount(&bctx, null);
+    defer remounted.deinit(gpa);
+    const remounted_image: *RenderImage = @fieldParentPtr("base", remounted.renderObject().?);
+    try std.testing.expectEqual(remounted_image.img_handle.cache_id, handle.cache_id);
 }
 
 test "Image update preserves a decoded image when only its display size changes" {

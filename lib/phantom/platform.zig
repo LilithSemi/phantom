@@ -235,6 +235,8 @@ pub const Platform = struct {
     read_identity: ?*const fn (*anyopaque) ?Identity = null,
     read_clipboard: ?*const fn (*anyopaque, ClipboardReadSink) bool = null,
     write_clipboard: ?*const fn (*anyopaque, []const u8) bool = null,
+    /// The host delivers paste through its own input event.
+    clipboard_paste_event: bool = false,
     lifecycle_state: ?*const fn (*anyopaque) LifecycleState = null,
     set_lifecycle_sink: ?*const fn (*anyopaque, ?LifecycleSink) void = null,
 

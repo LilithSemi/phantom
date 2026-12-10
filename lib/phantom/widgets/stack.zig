@@ -107,6 +107,7 @@ pub const RenderStack = struct {
     sink: ?*phantom.FaultSink = null,
     children: std.ArrayList(*RenderObject) = .empty,
     offsets: std.ArrayList(geom.PhysicalOffset) = .empty,
+    hide_first: bool = false,
 
     /// Report an allocation failure that costs the stack a child this frame.
     fn reportOom(self: *RenderStack, msg: []const u8) void {
@@ -147,6 +148,7 @@ pub const RenderStack = struct {
         // Iterate by offsets length so a short offsets list (OOM during layout)
         // never indexes out of bounds; children beyond it are skipped this frame.
         for (self.offsets.items, 0..) |off, i| {
+            if (i == 0 and self.hide_first) continue;
             try self.children.items[i].paint(cv, offset.add(off));
         }
     }
@@ -163,11 +165,20 @@ pub const RenderStack = struct {
 
 pub const Stack = struct {
     children: []const Widget,
+    /// The first child still sizes the stack while hidden.
+    hide_first: bool = false,
 
     const vtable = Widget.VTable{ .mount = mount, .update = update };
 
     pub fn widget(self: *const Stack) Widget {
         return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    fn setFirstHidden(el: *Element, hidden: bool) void {
+        if (el.children.items.len == 0) return;
+        const first = el.children.items[0];
+        if (hidden and !first.inert) first.releaseInput();
+        first.inert = hidden;
     }
 
     fn syncChildren(rs: *RenderStack, el: *Element, gpa: std.mem.Allocator) void {
@@ -205,6 +216,8 @@ pub const Stack = struct {
         };
         errdefer el.deinit(gpa);
         try el.updateChildren(self.children, bctx);
+        rs.hide_first = self.hide_first;
+        if (self.hide_first) setFirstHidden(el, true);
         syncChildren(rs, el, gpa);
         return el;
     }
@@ -212,7 +225,10 @@ pub const Stack = struct {
     fn update(ptr: *const anyopaque, el: *Element, bctx: *BuildContext) anyerror!void {
         const self: *const Stack = @ptrCast(@alignCast(ptr));
         const rs: *RenderStack = @fieldParentPtr("base", el.render_object.?);
+        if (rs.hide_first and !self.hide_first) setFirstHidden(el, false);
         try el.updateChildren(self.children, bctx);
+        rs.hide_first = self.hide_first;
+        if (self.hide_first) setFirstHidden(el, true);
         syncChildren(rs, el, bctx.owner.gpa);
     }
 };

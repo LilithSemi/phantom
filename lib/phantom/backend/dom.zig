@@ -218,7 +218,7 @@ const PageWriter = struct {
         }
         if (n.style.len > 0) try self.css.print(gpa, ".p{d}{{{s}}}", .{ id, n.style });
 
-        if (std.mem.eql(u8, n.tag, "img")) return self.html.append(gpa, '>');
+        if (std.mem.eql(u8, n.tag, "img") or std.mem.eql(u8, n.tag, "input")) return self.html.append(gpa, '>');
         if (n.kind == .element_svg and n.children.len == 0 and n.text.len == 0) {
             return self.html.appendSlice(gpa, "/>");
         }
@@ -683,7 +683,7 @@ test "renderPage: an icon inside a scroll region is placed relative to the regio
     try std.testing.expect(std.mem.indexOf(u8, html, "left:1.25rem;top:2.5rem") != null);
 }
 
-test "renderPage: push_scroll emits overflow:scroll containers and adjusts child coords" {
+test "renderPage: push_scroll emits axis-specific overflow and adjusts child coords" {
     var list = dl.DisplayList{};
     defer list.deinit(std.testing.allocator);
 
@@ -706,8 +706,7 @@ test "renderPage: push_scroll emits overflow:scroll containers and adjusts child
     defer std.testing.allocator.free(html);
 
     // Outer scroll container at viewport position
-    try std.testing.expect(std.mem.indexOf(u8, html, "overflow:scroll") != null);
-    try std.testing.expect(std.mem.indexOf(u8, html, "left:0.625rem;top:1.25rem;width:6.25rem;height:3.125rem;overflow:scroll") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "left:0.625rem;top:1.25rem;width:6.25rem;height:3.125rem;overflow-x:hidden;overflow-y:scroll") != null);
     // Inner content div with content size
     try std.testing.expect(std.mem.indexOf(u8, html, "position:relative;width:6.25rem;height:18.75rem") != null);
     // Child rrect with adjusted coords: left=0 (10-10), top=100 (120-20)
@@ -838,4 +837,55 @@ test "renderPage: one input gives the same bytes on every run" {
 
     try std.testing.expectEqualStrings(first.html, second.html);
     try std.testing.expectEqualStrings(first.css, second.css);
+}
+
+test "renderPage: a gradient with corners puts both in the stylesheet, never in a style attribute" {
+    const gpa = std.testing.allocator;
+    var list = dl.DisplayList{};
+    defer list.deinit(gpa);
+    const stops = [_]dl.GradientStop{
+        .{ .offset = 0, .color = geom.Color.rgb(1, 0, 0) },
+        .{ .offset = 0.25, .color = geom.Color{ .r = 0, .g = 0, .b = 1, .a = 0.5 } },
+    };
+    try list.append(gpa, .{ .rrect = .{
+        .rect = .{ .x = 0, .y = 0, .width = 32, .height = 16 },
+        .radius = 0,
+        .color = geom.Color.rgb(0, 1, 0),
+        .gradient = .{ .angle = 45, .stops = &stops },
+        .corners = .{ .tl = 8, .tr = 8, .br = 0, .bl = 0 },
+    } });
+    var page = try buildPage(gpa, list);
+    defer page.deinit(gpa);
+
+    try std.testing.expect(std.mem.indexOf(u8, page.html, "style=") == null);
+    try std.testing.expectEqualStrings("<div class=\"p0\"><div class=\"p1 pb-182030763ed376\"></div></div>", page.html);
+    try std.testing.expectEqualStrings("html,body{margin:0;background:rgb(0,0,0)}" ++
+        ".p0{position:relative;width:4rem;height:2rem;background:rgb(0,0,0)}" ++
+        ".p1{position:absolute;left:0;top:0;width:2rem;height:1rem}" ++
+        ".pb-182030763ed376{border-radius:0.5rem 0.5rem 0 0;background-image:linear-gradient(45deg,rgba(255,0,0,1) 0%,rgba(0,0,255,0.5) 25%)}", page.css);
+}
+
+test "renderPage: a shadow is a div before its surface with the box shadow in the stylesheet" {
+    const gpa = std.testing.allocator;
+    var list = dl.DisplayList{};
+    defer list.deinit(gpa);
+    const rect: geom.PhysicalRect = .{ .x = 8, .y = 8, .width = 32, .height = 16 };
+    try list.append(gpa, .{ .shadow = .{
+        .rect = rect,
+        .radius = 4,
+        .offset = .{ .x = 0, .y = 2 },
+        .blur = 6,
+        .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.15 },
+    } });
+    try list.append(gpa, .{ .rrect = .{ .rect = rect, .radius = 4, .color = geom.Color.rgb(1, 1, 1) } });
+    var page = try buildPage(gpa, list);
+    defer page.deinit(gpa);
+
+    try std.testing.expect(std.mem.indexOf(u8, page.html, "style=") == null);
+    try std.testing.expectEqualStrings("<div class=\"p0\"><div class=\"p1 pb-a9c5545e0f45c2a6\"></div><div class=\"p2\"></div></div>", page.html);
+    try std.testing.expectEqualStrings("html,body{margin:0;background:rgb(0,0,0)}" ++
+        ".p0{position:relative;width:4rem;height:2rem;background:rgb(0,0,0)}" ++
+        ".p1{position:absolute;left:0.5rem;top:0.5rem;width:2rem;height:1rem;border-radius:0.25rem}" ++
+        ".p2{position:absolute;left:0.5rem;top:0.5rem;width:2rem;height:1rem;border-radius:0.25rem;background:rgba(255,255,255,1)}" ++
+        ".pb-a9c5545e0f45c2a6{box-shadow:0 0.125rem 0.375rem 0 rgba(0,0,0,0.15);pointer-events:none}", page.css);
 }

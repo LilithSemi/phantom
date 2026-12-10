@@ -314,6 +314,10 @@ pub const Router = struct {
 pub const RouteLink = struct {
     to: []const u8,
     child: Widget,
+    /// Include the link in Tab traversal. Assistive technology can focus it either way.
+    keyboard: bool = false,
+    /// Mark the current destination and initially focus it in keyboard mode.
+    current: bool = false,
 
     pub fn widget(self: *const RouteLink) Widget {
         return phantom.StatefulWidget(RouteLink, self);
@@ -323,19 +327,22 @@ pub const RouteLink = struct {
         base: phantom.StateBase = .{},
         target: Location = .{},
         child: Widget = undefined,
+        keyboard: bool = false,
+        current: bool = false,
         /// A copy, not a pointer. `Router.of` returns a pointer into the
         /// router State, which is stable, but copying the small struct keeps
         /// this State free of any question about who outlives whom.
         handle: ?RouterHandle = null,
 
         pub fn initState(s: *State, config: *const RouteLink) !void {
-            try s.target.set(config.to);
-            s.child = config.child;
+            try s.didUpdateWidget(config);
         }
 
         pub fn didUpdateWidget(s: *State, config: *const RouteLink) !void {
             try s.target.set(config.to);
             s.child = config.child;
+            s.keyboard = config.keyboard;
+            s.current = config.current;
         }
 
         fn tap(ctx: *anyopaque) void {
@@ -349,14 +356,35 @@ pub const RouteLink = struct {
             h.push(s.target.slice());
         }
 
+        fn key(ctx: *anyopaque, event: phantom.input.KeyEvent) bool {
+            if (event.action == .release or !event.mods.none()) return false;
+            if (event.keysym != .enter and event.keysym != phantom.input.Keysym.fromCodepoint(' ')) return false;
+            if (event.action == .press) tap(ctx);
+            return true;
+        }
+
         pub fn build(s: *State, b: *BuildContext) anyerror!Widget {
             // Resolved on every build, because a rebuilt tree can move this
             // link under a different router.
             s.handle = if (Router.of(b)) |h| h.* else null;
-            return b.new(phantom.GestureDetector{
+            const gesture = b.new(phantom.GestureDetector{
                 .on_tap = tap,
                 .ctx = s,
                 .child = s.child,
+            }).widget();
+            const theme = phantom.Theme.of(b);
+            return b.new(phantom.Focus{
+                .autofocus = s.keyboard and s.current,
+                .programmatic_only = !s.keyboard,
+                .on_key = key,
+                .ctx = s,
+                .semantics = .{ .role = .link, .current_page = s.current, .activate = tap, .context = s },
+                .outline = .{
+                    .radius = theme.controls.radius,
+                    .color = theme.color(.focus),
+                    .width = theme.controls.focus_width,
+                },
+                .child = gesture,
             }).widget();
         }
     };

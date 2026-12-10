@@ -11,6 +11,10 @@ pub const apc = esc ++ "_";
 
 pub const alt_screen_on = csi ++ "?1049h";
 pub const alt_screen_off = csi ++ "?1049l";
+/// Save and restore the terminal title on the xterm title stack, so a title set
+/// with the OSC 0 sequence goes back to the previous one on exit.
+pub const title_save = csi ++ "22;0t";
+pub const title_restore = csi ++ "23;0t";
 pub const cursor_hide = csi ++ "?25l";
 pub const cursor_show = csi ++ "?25h";
 pub const clear_screen = csi ++ "2J";
