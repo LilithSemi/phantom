@@ -6,6 +6,7 @@
 //! OOM `new` does not panic: it records a fault and returns an inert sentinel.
 
 const std = @import("std");
+const chorus = @import("chorus");
 const FaultSink = @import("FaultSink.zig");
 const BuildOwner = @import("BuildOwner.zig");
 const panic_mod = @import("panic.zig");
@@ -44,6 +45,12 @@ pub fn renderDevice(self: *const BuildContext) ?BuildOwner.RenderDevice {
 /// next build. A backend with no window ignores it.
 pub fn setFullscreen(self: *BuildContext, on: bool) void {
     self.owner.fullscreen_request = on;
+}
+
+/// The audio player of the app, which connects on the first call. Null when the
+/// backend has no audio or the setup failed. The pointer lasts as long as the app.
+pub fn audio(self: *BuildContext) ?*chorus.Player {
+    return self.owner.audio.open(self.owner.gpa, self.owner.io);
 }
 
 /// Copy a slice into the scratch arena and return a stable slice. On OOM:

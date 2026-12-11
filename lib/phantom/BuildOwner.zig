@@ -109,6 +109,7 @@ pointer_locks: std.ArrayList(*const PointerLockEntry) = .empty,
 /// Native nested-compositor host, type-erased to keep the portable widget core
 /// free of Wayland and Prism types.
 compositor_host: ?*anyopaque = null,
+audio: @import("audio.zig") = .{},
 /// Filled in by the backend that has a browser. Every other backend leaves it
 /// empty, and the router then keeps its history in memory only.
 platform: @import("platform.zig").Platform = .{},
@@ -199,6 +200,7 @@ pub fn deinit(self: *BuildOwner) void {
     self.clipboard_text.deinit(self.gpa);
     self.window_titles.deinit(self.gpa);
     self.pointer_locks.deinit(self.gpa);
+    self.audio.deinit();
 }
 
 /// The mounted `PointerLock` that owns the pointer, or null when none asks for a

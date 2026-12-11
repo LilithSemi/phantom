@@ -52,3 +52,21 @@ configured ongoing notification while the service runs.
 This transport is suitable for Chock maintaining its own daemon connection.
 It does not require Firebase: the foreground service receives daemon events and
 posts local Android notifications through Phantom.
+
+## Audio
+
+`BuildContext.audio()` returns a `*chorus.Player`, or null when the backend has
+no audio or the setup failed. It connects on the first call. The window, terminal
+and web backends keep it running. The app imports `chorus` to name its types.
+
+```zig
+if (context.audio()) |player| {
+    const hum = try player.load(.{ .bytes = hum_wav }, .{});
+    self.voice = try player.play(hum, .{ .loop = true, .gain = 0.3 });
+}
+```
+
+The `chorus.Context` is `player.context`. On a machine with no audio device
+Chorus falls back to a backend that drops the sound. Check
+`player.context.info().backend` to tell. A browser starts sound only after the
+person touched the page, and Phantom resumes it from the first input event.

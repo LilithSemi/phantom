@@ -426,6 +426,8 @@ fn addAppImports(app_mod: *std.Build.Module, phantom_mod: *std.Build.Module, imp
         }
         app_mod.addImport(import.name, import.module);
     }
+    // The same copy that phantom uses, so the player types match.
+    app_mod.addImport("chorus", phantom_mod.import_table.get("chorus").?);
 }
 
 /// The web page of an app as build outputs, before anything is installed.
@@ -543,6 +545,10 @@ pub fn addWebDist(b: *std.Build, phantom_dep: *std.Build.Dependency, opts: appme
         .target = wasm_target,
         .optimize = opts.optimize,
     });
+    phantom_wasm.addImport("chorus", phantom_dep.builder.dependency("chorus", .{
+        .target = wasm_target,
+        .optimize = opts.optimize,
+    }).module("chorus"));
 
     // webidl lives in phantom's own dependency tree.
     const webidl_dep = phantom_dep.builder.dependency("webidl", .{});
@@ -738,6 +744,10 @@ fn addHostExe(
         .target = host,
         .optimize = opts.optimize,
     });
+    phantom_host.addImport("chorus", phantom_dep.builder.dependency("chorus", .{
+        .target = host,
+        .optimize = opts.optimize,
+    }).module("chorus"));
     const app_mod = b.createModule(.{
         .root_source_file = opts.root,
         .target = host,
@@ -1007,6 +1017,8 @@ pub fn build(b: *std.Build) void {
 
     phantom.addImport("lattice", lattice_dep.module("lattice"));
     phantom.addImport("prism", lattice_dep.module("lattice").import_table.get("prism").?);
+    const chorus_dep = b.dependency("chorus", .{ .target = target, .optimize = optimize });
+    phantom.addImport("chorus", chorus_dep.module("chorus"));
     if (target.result.os.tag == .linux and !target.result.abi.isAndroid()) {
         phantom.addImport("wayland", lattice_dep.module("lattice").import_table.get("wayland").?);
         const dbus_dep = b.dependency("dbus", .{
@@ -1093,6 +1105,10 @@ pub fn build(b: *std.Build) void {
         .target = wasm_target,
         .optimize = optimize,
     });
+    phantom_wasm.addImport("chorus", b.dependency("chorus", .{
+        .target = wasm_target,
+        .optimize = optimize,
+    }).module("chorus"));
 
     const webidl_dep = b.dependency("webidl", .{});
     const dom_client = webidl.generateModule(b, webidl_dep, .{

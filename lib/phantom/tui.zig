@@ -655,6 +655,7 @@ pub const Session = struct {
         self.sink = .{ .diagnostics = opts.diagnostics orelse &self.diag_writer.interface };
         self.owner = .{ .gpa = gpa, .sink = &self.sink, .io = io, .environ = environ };
         errdefer self.owner.deinit();
+        self.owner.audio.options = .{ .app_name = opts.app_id, .environ = environ };
         if (linux_open_url_builds) {
             self.platform_host = LinuxPlatformHost.initForApp(gpa, io, environ.get("DBUS_SESSION_BUS_ADDRESS"), environ, opts.app_id) catch
                 LinuxPlatformHost.init(gpa, io, environ.get("DBUS_SESSION_BUS_ADDRESS"));
@@ -787,6 +788,7 @@ pub const Session = struct {
     /// calls `deinit`.
     pub fn step(self: *Session) !bool {
         if (!self.running) return false;
+        self.owner.audio.poll(std.Io.Clock.now(.awake, self.owner.io).nanoseconds);
         try self.renderFrame();
 
         // A terminal without in-band resize reports (mode 2048) uses SIGWINCH

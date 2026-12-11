@@ -355,6 +355,7 @@ test {
     _ = @import("phantom/backend/glyph_atlas.zig");
     _ = @import("phantom/panic.zig");
     _ = @import("phantom/BuildOwner.zig");
+    _ = @import("phantom/audio.zig");
     _ = @import("phantom/stateful.zig");
     _ = @import("phantom/text.zig");
     _ = @import("phantom/icon/path.zig");

@@ -388,6 +388,7 @@ pub const Session = struct {
         self.sink = .{ .diagnostics = opts.diagnostics orelse &self.diag_writer.interface };
         self.owner = .{ .gpa = gpa, .sink = &self.sink, .io = io, .environ = environ };
         errdefer self.owner.deinit();
+        self.owner.audio.options = .{ .app_name = opts.title, .environ = environ };
         if (linux_open_url_builds) {
             self.platform_host = if (environ) |env|
                 LinuxPlatformHost.initForApp(gpa, io, session_bus_address, env, opts.app_id) catch LinuxPlatformHost.init(gpa, io, session_bus_address)
@@ -501,6 +502,7 @@ pub const Session = struct {
         if (!self.running) return false;
         if (linux_open_url_builds) self.platform_host.poll();
         if (self.host) |*host| try host.pump();
+        self.owner.audio.poll(std.Io.Clock.now(.awake, self.io).nanoseconds);
 
         // Drain already-ready parent-compositor events before testing frame
         // availability. Previously frame-done was not observed until after the
@@ -513,7 +515,7 @@ pub const Session = struct {
             try self.renderFrame();
             if (linux_open_url_builds) self.platform_host.finishAccessibilityFrame();
         }
-        try self.ctx.poll(self.opts.poll_ms, handleEvent, self);
+        try self.ctx.poll(self.owner.audio.waitMs(self.opts.poll_ms), handleEvent, self);
         // A hosted client may have written requests while the outer Wayland
         // connection was waiting. Service and flush those requests on this
         // turn instead of adding another full shell iteration of latency.

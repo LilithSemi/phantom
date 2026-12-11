@@ -16,6 +16,10 @@
             .url = "git+https://git.lilithsemi.com/LilithSemi/dbus.zig#ac21c343ceee75c0a5ea1793096751ca851abfa1",
             .hash = "dbus-0.1.0-8F4MwG8vBAC1eyINQZ4xQIwrt9zl9M5D1LgTdzoFlvMl",
         },
+        .chorus = .{
+            .url = "git+https://git.lilithsemi.com/LilithSemi/chorus#c3a5035f016539b0a1e6c1c7eb7a53e05425ad70",
+            .hash = "chorus-0.1.0-qNUYzAonSACOWL1Ld5NpREaDO6at4jnFSk9EZQh_TIid",
+        },
     },
     .paths = .{
         "build",

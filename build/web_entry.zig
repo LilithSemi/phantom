@@ -584,6 +584,8 @@ export fn init(doc_handle: u32, body_handle: u32, window_handle: u32, root_font:
 export fn dispatchTap(app: usize, x: f32, y: f32) void {
     if (app == 0) return;
     const a: *phantom.web.WebApp = @ptrFromInt(app);
+    // Safari starts audio only from inside an input event.
+    defer a.owner.audio.poll(a.mono_ns);
     a.dispatchTap(fromCss(x), fromCss(y));
 }
 export fn dispatchHover(app: usize, x: f32, y: f32, inside: bool) void {
@@ -594,6 +596,7 @@ export fn dispatchHover(app: usize, x: f32, y: f32, inside: bool) void {
 export fn dispatchDrag(app: usize, x: f32, y: f32, phase: u32) bool {
     if (app == 0) return false;
     const a: *phantom.web.WebApp = @ptrFromInt(app);
+    defer a.owner.audio.poll(a.mono_ns);
     return a.dispatchDrag(fromCss(x), fromCss(y), switch (phase) {
         0 => .down,
         1 => .move,
@@ -718,6 +721,7 @@ fn actionFrom(bits: u32) phantom.input.KeyAction {
 export fn dispatchKey(app: usize, keysym: u32, mods: u32, action: u32) u32 {
     if (app == 0) return 0;
     const a: *phantom.web.WebApp = @ptrFromInt(app);
+    defer a.owner.audio.poll(a.mono_ns);
     return @intFromBool(a.dispatchKey(.{
         .keysym = @fromBackingInt(@intCast(keysym)),
         .mods = modsFrom(mods),
@@ -730,6 +734,7 @@ export fn dispatchKey(app: usize, keysym: u32, mods: u32, action: u32) u32 {
 export fn dispatchChar(app: usize, codepoint: u32, mods: u32, action: u32) u32 {
     if (app == 0 or codepoint > 0x10FFFF) return 0;
     const a: *phantom.web.WebApp = @ptrFromInt(app);
+    defer a.owner.audio.poll(a.mono_ns);
     return @intFromBool(a.dispatchChar(@intCast(codepoint), modsFrom(mods), actionFrom(action)));
 }
 

@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const phantom = @import("../phantom.zig");
 
 /// How many distinct fonts one page can register. A theme brings three and an
@@ -93,6 +94,7 @@ pub const WebApp = struct {
         self.wall_ns = @as(i96, @intFromFloat(wall_ms)) * std.time.ns_per_ms;
         self.mono_ns = @intFromFloat(mono_ms * std.time.ns_per_ms);
         self.owner.scheduler.tick(self.mono_ns);
+        self.owner.audio.poll(self.mono_ns);
         // An unconditional render would build, lay out, paint and diff the
         // tree 60 times a second, so repaint only when a callback marked
         // something dirty or moved a scroll offset.
@@ -1204,6 +1206,8 @@ pub fn mount(
     errdefer gpa.destroy(owner);
     owner.* = .{ .gpa = gpa, .sink = sink };
     errdefer owner.deinit();
+    // A server renders this tree too, and it must not play sound.
+    if (builtin.cpu.arch.isWasm()) owner.audio.options = .{ .app_name = "phantom" };
     const view_id = try phantom.View.open(owner, .{
         .title = "web",
         .size = logical_viewport,
