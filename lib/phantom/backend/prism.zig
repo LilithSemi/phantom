@@ -1052,6 +1052,7 @@ pub const PrismBackend = struct {
                         .binding = self.image_sampler_binding,
                         .image = texture.?,
                         .filter = .linear,
+                        .min_filter = .linear,
                     }),
                 }
                 try cb.bindVertexBuffer(buffer);
