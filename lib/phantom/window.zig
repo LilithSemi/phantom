@@ -103,6 +103,8 @@ pub fn open(
             .height = opts.height,
             .color = lattice.ColorConfig.sdr(.xrgb8888),
             .decoration_mode = .client_side,
+            // Hosted clients draw at scale 1, so a compositor window does too.
+            .hidpi = !opts.compositor,
         }) catch {
             ctx.deinit();
             return null;
@@ -292,10 +294,10 @@ pub const Session = struct {
     /// report no position of their own, so both land wherever the last motion
     /// left the pointer.
     last_point: phantom.PhysicalOffset,
-    /// Physical pixels for each logical pixel, applied to incoming pointer
-    /// coordinates as well as to layout. See `step` for why it is 1.0 today.
     /// Whether the last `step` drew. Read through `drewFrame`.
     drew_frame: bool,
+    /// Physical pixels for each logical pixel. Pointer positions arrive in
+    /// physical pixels, and scroll distances arrive in logical pixels.
     scale: f32,
     running: bool,
     mobile: bool,
@@ -416,12 +418,7 @@ pub const Session = struct {
             } else return error.CompositorUnsupported;
         }
 
-        // Build a View from the surface's logical size. lattice does not
-        // negotiate buffer scaling today so rt.width == desc.width and the
-        // framebuffer ratio evaluates to 1.0. The machinery is wired; native
-        // auto-upgrades when lattice adds buffer scaling (set_buffer_scale or
-        // the fractional-scale protocol). Native HiDPI is blocked on lattice
-        // until that protocol lands.
+        // The first frame replaces this scale with the one the surface reports.
         _ = try phantom.View.open(&self.owner, .{
             .title = opts.title,
             .size = .{
@@ -556,22 +553,11 @@ pub const Session = struct {
             .width = @floatFromInt(rt.width),
             .height = @floatFromInt(rt.height),
         };
-        // Native has no buffer scaling (lattice sets neither set_buffer_scale
-        // nor fractional-scale), so the surface, the framebuffer AND the
-        // wl_pointer surface-local coordinates are all the SAME physical pixels
-        // 1:1 at the current surface size. The scale is therefore 1.0. Do NOT
-        // derive it from rt.width/surface.desc.width: a tiling or resizing
-        // compositor makes rt.width differ from the requested desc.width, and
-        // that ratio is a window RESIZE, not a DPI scale. Using it would zoom
-        // the content AND multiply pointer coordinates, so hit testing would
-        // miss. When lattice gains HiDPI, derive this from the wl_output scale
-        // or the fractional-scale protocol, not from rt against desc.
-        self.scale = 1.0;
-        // Logical size equals physical size at scale 1.0. This is the CURRENT
-        // surface size, so `MediaQuery.of` reports the live size on a resize;
-        // the layout below IS the relayout.
+        // The target and the pointer positions are in pixels. The scale comes from
+        // the surface, because a resize also changes the ratio of `rt` to `desc`.
+        self.scale = self.ctx.surfaceScale(self.surface.id);
         self.owner.setActiveViewMetrics(.{
-            .size = .{ .width = vp.width, .height = vp.height },
+            .size = .{ .width = vp.width / self.scale, .height = vp.height / self.scale },
             .dpr = self.scale,
             .text_scale = 1.0,
         });
@@ -662,8 +648,8 @@ pub const Session = struct {
             .input => |ie| switch (ie) {
                 .pointer_motion => |m| {
                     self.last_point = .{
-                        .x = @as(f32, @floatCast(m.x)) * self.scale,
-                        .y = @as(f32, @floatCast(m.y)) * self.scale,
+                        .x = @floatCast(m.x),
+                        .y = @floatCast(m.y),
                     };
                     self.dispatcher.move(self.el, self.last_point);
                     if (self.host) |*host| _ = host.pointerMotion(self.last_point);
