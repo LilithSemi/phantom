@@ -1000,8 +1000,8 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const gpu_drivers: ?[]const u8 = b.option([]const u8, "gpu-drivers", "Specific GPU drivers to enable, defaults to Prism's choice.") orelse
-        if (target.result.abi.isAndroid()) @as([]const u8, "vulkan,software") else null;
+    const gpu_drivers: ?[]const []const u8 = b.option([]const []const u8, "gpu-drivers", "GPU driver to enable; repeat to select multiple drivers. Defaults to Prism's choice.") orelse
+        if (target.result.abi.isAndroid()) @as([]const []const u8, &.{ "vulkan", "software" }) else null;
 
     const phantom = b.addModule("phantom", .{
         .root_source_file = b.path("lib/phantom.zig"),
@@ -1053,9 +1053,8 @@ pub fn build(b: *std.Build) void {
 
     // These references exercise a native Linux software-rendered frame.
     const has_software = if (gpu_drivers) |drivers| blk: {
-        var names = std.mem.splitScalar(u8, drivers, ',');
-        while (names.next()) |name| {
-            if (std.mem.eql(u8, std.mem.trim(u8, name, " "), "software")) break :blk true;
+        for (drivers) |name| {
+            if (std.mem.eql(u8, name, "software")) break :blk true;
         }
         break :blk false;
     } else true;

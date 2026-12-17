@@ -4,7 +4,7 @@ const phantom = @import("phantom");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const gpu_drivers = b.option([]const u8, "gpu-drivers", "Specific GPU drivers to enable");
+    const gpu_drivers = b.option([]const []const u8, "gpu-drivers", "GPU driver to enable; repeat to select multiple drivers");
 
     const phantom_dep = b.dependency("phantom", .{
         .target = target,
