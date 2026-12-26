@@ -93,8 +93,10 @@ pub const Session = struct {
     output: Output,
     input: Input,
     timer: efi.Event,
-    /// The timer signals seen so far. Each is one `tick_ns` of the clock.
+    /// The timer signals seen so far. Each is one `tick_ns` of the clock when
+    /// the CPU has no counter.
     ticks: u64,
+    counter: ?Counter,
     viewport: phantom.PhysicalSize,
 
     arena: std.heap.ArenaAllocator,
@@ -141,6 +143,7 @@ pub const Session = struct {
         errdefer self.bs.closeEvent(self.timer) catch {};
         try self.bs.setTimer(self.timer, .periodic, tick_ns / 100);
         self.ticks = 0;
+        self.counter = Counter.calibrate(self.bs);
 
         self.arena = std.heap.ArenaAllocator.init(gpa);
         errdefer self.arena.deinit();
@@ -219,9 +222,11 @@ pub const Session = struct {
         self.snapshot.reset();
     }
 
-    /// The session clock in nanoseconds. A periodic timer signal does not
-    /// queue, so the clock runs slow while a frame takes longer than a tick.
+    /// The session clock in nanoseconds. Without a CPU counter it counts timer
+    /// signals. A periodic timer signal does not queue, so that clock runs
+    /// slow while a frame takes longer than a tick.
     pub fn now(self: *const Session) phantom.Scheduler.Nanos {
+        if (self.counter) |c| return c.elapsed();
         return @as(phantom.Scheduler.Nanos, self.ticks) * tick_ns;
     }
 
@@ -285,6 +290,51 @@ pub const Session = struct {
         const w = self.sink.diagnostics orelse return;
         w.print(fmt, args) catch {};
         w.flush() catch {};
+    }
+};
+
+/// A free-running CPU counter, so that the clock follows real time while a
+/// frame takes longer than a tick. The UEFI time service can have a
+/// resolution of one second.
+const Counter = struct {
+    start: u64,
+    /// Counts per second, found with `stall` at start.
+    hz: u64,
+
+    const calibrate_us = 10_000;
+
+    fn calibrate(bs: *BootServices) ?Counter {
+        const before = read() orelse return null;
+        bs.stall(calibrate_us) catch return null;
+        const after = read() orelse return null;
+        if (after <= before) return null;
+        return .{ .start = after, .hz = (after - before) * (std.time.us_per_s / calibrate_us) };
+    }
+
+    fn elapsed(self: Counter) phantom.Scheduler.Nanos {
+        const counts = (read() orelse self.start) -% self.start;
+        return @intCast(@as(u128, counts) * std.time.ns_per_s / self.hz);
+    }
+
+    fn read() ?u64 {
+        return switch (@import("builtin").cpu.arch) {
+            .riscv64 => asm volatile ("rdtime %[r]"
+                : [r] "=r" (-> u64),
+            ),
+            .aarch64 => asm volatile ("mrs %[r], cntvct_el0"
+                : [r] "=r" (-> u64),
+            ),
+            .x86_64 => blk: {
+                var lo: u32 = undefined;
+                var hi: u32 = undefined;
+                asm volatile ("rdtsc"
+                    : [lo] "={eax}" (lo),
+                      [hi] "={edx}" (hi),
+                );
+                break :blk @as(u64, hi) << 32 | lo;
+            },
+            else => null,
+        };
     }
 };
 

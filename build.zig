@@ -27,6 +27,9 @@ pub fn addApp(b: *std.Build, phantom_dep: *std.Build.Dependency, opts: appmeta.A
     if (t.cpu.arch == .wasm32) {
         return addWebApp(b, phantom_dep, opts); // Task C5
     }
+    if (t.os.tag == .uefi) {
+        return addUefiApp(b, phantom_dep, phantom_mod, opts);
+    }
     const desktop_ok = switch (t.os.tag) {
         // Linux gets the window path and the terminal path.
         .linux => !t.abi.isAndroid(),
@@ -119,6 +122,86 @@ pub fn addApp(b: *std.Build, phantom_dep: *std.Build.Dependency, opts: appmeta.A
         step.dependOn(&b.addInstallFileWithDir(icon.path, .prefix, dest).step);
     }
 
+    return step;
+}
+
+/// Build `<id>.efi` for a UEFI target. Zig cannot link a riscv64 PE, so riscv64
+/// links a static PIE ELF and elf2efi from uefi.zig writes the PE.
+fn addUefiApp(b: *std.Build, phantom_dep: *std.Build.Dependency, phantom_mod: *std.Build.Module, opts: appmeta.AppOptions) *std.Build.Step {
+    const step = b.step(b.fmt("app-{s}", .{opts.id}), b.fmt("Package {s} (UEFI)", .{opts.id}));
+    const riscv = opts.target.result.cpu.arch == .riscv64;
+    const target = if (riscv) blk: {
+        var query = opts.target.query;
+        query.ofmt = .elf;
+        break :blk b.resolveTargetQuery(query);
+    } else opts.target;
+    const uefi_dep = phantom_dep.builder.lazyDependency("uefi", .{
+        .target = target,
+        .optimize = opts.optimize,
+    }) orelse return step;
+
+    const app_mod = b.createModule(.{
+        .root_source_file = opts.root,
+        .target = target,
+        .optimize = opts.optimize,
+        .single_threaded = true,
+    });
+    app_mod.addImport("phantom", phantom_mod);
+    addAppImports(app_mod, phantom_mod, opts.imports);
+
+    // The firmware gives no threads and no files, so the debug io must not
+    // try to start them.
+    const entry_src =
+        \\const std = @import("std");
+        \\const uefi = @import("uefi");
+        \\const phantom = @import("phantom");
+        \\const app = @import("app_root");
+        \\const app_options = @import("app_options");
+        \\pub const std_options = uefi.std_options;
+        \\pub const panic = uefi.panic;
+        \\pub const std_options_debug_threaded_io: ?*std.Io.Threaded = null;
+        \\pub const std_options_debug_io: std.Io = std.Io.failing;
+        \\pub fn main() std.os.uefi.Status {
+        \\    const out = uefi.init();
+        \\    phantom.Uefi.run(std.os.uefi.pool_allocator, phantom.Root.plain(app.root), .{
+        \\        .title = app_options.title,
+        \\        .app_id = app_options.id,
+        \\    }) catch |err| {
+        \\        out.print("{s}: {t}\n", .{ app_options.id, err }) catch {};
+        \\        return .aborted;
+        \\    };
+        \\    return .success;
+        \\}
+    ;
+    const entry = b.addWriteFiles().add("main.zig", entry_src);
+    const uefi_options = b.addOptions();
+    uefi_options.addOption([]const u8, "id", opts.id);
+    uefi_options.addOption([]const u8, "title", opts.title orelse opts.name.default);
+    const exe = b.addExecutable(.{
+        .name = execName(b, opts.id, opts.exec_name),
+        .root_module = b.createModule(.{
+            .root_source_file = entry,
+            .target = target,
+            .optimize = opts.optimize,
+            .single_threaded = true,
+            .imports = &.{
+                .{ .name = "uefi", .module = uefi_dep.module("uefi") },
+                .{ .name = "phantom", .module = phantom_mod },
+                .{ .name = "app_root", .module = app_mod },
+                .{ .name = "app_options", .module = uefi_options.createModule() },
+            },
+        }),
+    });
+
+    const efi_name = b.fmt("{s}.efi", .{opts.id});
+    const efi = if (riscv) blk: {
+        exe.pie = true;
+        exe.entry = .{ .symbol_name = "EfiMain" };
+        const convert = b.addRunArtifact(uefi_dep.artifact("elf2efi"));
+        convert.addFileArg(exe.getEmittedBin());
+        break :blk convert.addOutputFileArg(efi_name);
+    } else exe.getEmittedBin();
+    step.dependOn(&b.addInstallFileWithDir(efi, .bin, efi_name).step);
     return step;
 }
 
