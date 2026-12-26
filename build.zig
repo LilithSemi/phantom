@@ -427,7 +427,7 @@ fn addAppImports(app_mod: *std.Build.Module, phantom_mod: *std.Build.Module, imp
         app_mod.addImport(import.name, import.module);
     }
     // The same copy that phantom uses, so the player types match.
-    app_mod.addImport("chorus", phantom_mod.import_table.get("chorus").?);
+    if (phantom_mod.import_table.get("chorus")) |chorus| app_mod.addImport("chorus", chorus);
 }
 
 /// The web page of an app as build outputs, before anything is installed.
@@ -996,6 +996,27 @@ fn execName(b: *std.Build, id: []const u8, exec_name: ?[]const u8) []const u8 {
     return b.dupe(appmeta.resolveExecName(id, exec_name));
 }
 
+/// UEFI gets prism and no audio, D-Bus or Wayland.
+fn addPhantomImports(b: *std.Build, phantom: *std.Build.Module, gpu_drivers: ?[]const []const u8) void {
+    const target = phantom.resolved_target.?;
+    const optimize = phantom.optimize.?;
+    const lattice_dep = b.dependency("lattice", .{
+        .target = target,
+        .optimize = optimize,
+        .@"gpu-drivers" = gpu_drivers,
+    });
+    const lattice = lattice_dep.module("lattice");
+    phantom.addImport("prism", lattice.import_table.get("prism").?);
+    if (target.result.os.tag == .uefi) return;
+
+    phantom.addImport("lattice", lattice);
+    phantom.addImport("chorus", b.dependency("chorus", .{ .target = target, .optimize = optimize }).module("chorus"));
+    if (target.result.os.tag == .linux and !target.result.abi.isAndroid()) {
+        phantom.addImport("wayland", lattice.import_table.get("wayland").?);
+        phantom.addImport("dbus", b.dependency("dbus", .{ .target = target, .optimize = optimize }).module("dbus"));
+    }
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -1008,25 +1029,29 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    addPhantomImports(b, phantom, gpu_drivers);
 
-    const lattice_dep = b.dependency("lattice", .{
-        .target = target,
+    // A small UEFI exe that imports phantom, to prove that phantom compiles there.
+    const uefi_target = b.resolveTargetQuery(.{ .cpu_arch = .riscv64, .os_tag = .uefi, .ofmt = .elf });
+    const phantom_uefi = b.createModule(.{
+        .root_source_file = b.path("lib/phantom.zig"),
+        .target = uefi_target,
         .optimize = optimize,
-        .@"gpu-drivers" = gpu_drivers,
     });
-
-    phantom.addImport("lattice", lattice_dep.module("lattice"));
-    phantom.addImport("prism", lattice_dep.module("lattice").import_table.get("prism").?);
-    const chorus_dep = b.dependency("chorus", .{ .target = target, .optimize = optimize });
-    phantom.addImport("chorus", chorus_dep.module("chorus"));
-    if (target.result.os.tag == .linux and !target.result.abi.isAndroid()) {
-        phantom.addImport("wayland", lattice_dep.module("lattice").import_table.get("wayland").?);
-        const dbus_dep = b.dependency("dbus", .{
-            .target = target,
+    addPhantomImports(b, phantom_uefi, &.{"software"});
+    const check_uefi = b.addExecutable(.{
+        .name = "phantom-check-uefi",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("build/check_uefi.zig"),
+            .target = uefi_target,
             .optimize = optimize,
-        });
-        phantom.addImport("dbus", dbus_dep.module("dbus"));
-    }
+            .single_threaded = true,
+            .imports = &.{.{ .name = "phantom", .module = phantom_uefi }},
+        }),
+    });
+    check_uefi.pie = true;
+    check_uefi.entry = .{ .symbol_name = "EfiMain" };
+    b.step("check-uefi", "Check that phantom compiles for riscv64-uefi").dependOn(&b.addInstallArtifact(check_uefi, .{ .pdb_dir = .disabled }).step);
 
     // Every task in the terminal plan runs one named test. Without a filter the
     // full suite runs each time, which hides which test the task actually proved.

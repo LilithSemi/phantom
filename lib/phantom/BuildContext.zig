@@ -6,7 +6,7 @@
 //! OOM `new` does not panic: it records a fault and returns an inert sentinel.
 
 const std = @import("std");
-const chorus = @import("chorus");
+const chorus = @import("audio_backend.zig").chorus;
 const FaultSink = @import("FaultSink.zig");
 const BuildOwner = @import("BuildOwner.zig");
 const panic_mod = @import("panic.zig");

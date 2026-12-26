@@ -2,7 +2,7 @@
 //! the run loop of the backend keeps it going with `poll`.
 
 const std = @import("std");
-const chorus = @import("chorus");
+const chorus = @import("audio_backend.zig").chorus;
 
 const AudioHost = @This();
 
