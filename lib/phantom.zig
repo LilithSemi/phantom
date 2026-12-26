@@ -246,6 +246,10 @@ pub const App = app.App;
 pub const tui = @import("phantom/tui.zig");
 pub const Tui = tui.Tui;
 
+const is_uefi = @import("builtin").os.tag == .uefi;
+pub const uefi = if (is_uefi) @import("phantom/uefi.zig") else struct {};
+pub const Uefi = if (is_uefi) uefi.Uefi else void;
+
 pub const testing = @import("phantom/testing.zig");
 
 pub const web = @import("phantom/web.zig");

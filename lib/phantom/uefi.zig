@@ -1,0 +1,298 @@
+//! The UEFI host. It draws the tree on the GOP framebuffer through the software
+//! rasterizer and takes keys from the console input.
+const std = @import("std");
+const phantom = @import("../phantom.zig");
+const tui_pixels = @import("backend/tui_pixels.zig");
+pub const pixels = @import("uefi/pixels.zig");
+pub const keys = @import("uefi/keys.zig");
+
+const efi = std.os.uefi;
+const BootServices = efi.tables.BootServices;
+const Gop = efi.protocol.GraphicsOutput;
+const TextInputEx = efi.protocol.SimpleTextInputEx;
+const TextInput = efi.protocol.SimpleTextInput;
+
+/// The period of the clock timer.
+pub const tick_ns: u64 = 16 * std.time.ns_per_ms;
+
+pub const Options = struct {
+    title: []const u8 = "phantom",
+    /// Reverse-DNS id of the app. Kept for parity with the other hosts.
+    app_id: []const u8 = "phantom",
+    /// Where recovered faults go. Null drops them. The console output can draw
+    /// on the same screen as the GOP, so the session does not open it itself.
+    diagnostics: ?*std.Io.Writer = null,
+};
+
+pub const Uefi = struct {
+    /// Run the tree until the session stops. The app owns the firmware for as
+    /// long as this runs.
+    pub fn run(gpa: std.mem.Allocator, root: phantom.Root, opts: Options) !void {
+        var session: Session = undefined;
+        try session.init(gpa, root, opts);
+        defer session.deinit();
+        while (try session.step()) {}
+    }
+};
+
+const Input = union(enum) {
+    ex: *TextInputEx,
+    simple: *TextInput,
+    none,
+
+    fn event(self: Input) ?efi.Event {
+        return switch (self) {
+            .ex => |p| p.wait_for_key_ex,
+            .simple => |p| p.wait_for_key,
+            .none => null,
+        };
+    }
+
+    /// The next key stroke, or null when no key is waiting.
+    fn read(self: Input) !?keys.Scan {
+        switch (self) {
+            .ex => |p| {
+                const k = p.readKeyStroke() catch |err| switch (err) {
+                    error.NotReady => return null,
+                    else => return err,
+                };
+                return .{
+                    .scan_code = k.input.scan_code,
+                    .unicode_char = k.input.unicode_char,
+                    .shift_state = @bitCast(k.state.shift),
+                };
+            },
+            .simple => |p| {
+                const k = p.readKeyStroke() catch |err| switch (err) {
+                    error.NotReady => return null,
+                    else => return err,
+                };
+                return .{ .scan_code = k.scan_code, .unicode_char = k.unicode_char };
+            },
+            .none => return null,
+        }
+    }
+};
+
+/// How a frame reaches the screen.
+const Output = union(enum) {
+    /// A linear framebuffer in a format that `pixels` can write.
+    linear: struct { base: []u8, stride: usize, format: pixels.Format },
+    /// Any other GOP. The frame goes through `blt` from a BGRX buffer.
+    blt: []Gop.BltPixel,
+};
+
+/// One running UEFI app. `init`, then `step` until it returns false, then
+/// `deinit`. Build it at a stable address, because the owner keeps pointers
+/// into its fields.
+pub const Session = struct {
+    gpa: std.mem.Allocator,
+    opts: Options,
+    bs: *BootServices,
+    gop: *Gop,
+    output: Output,
+    input: Input,
+    timer: efi.Event,
+    /// The timer signals seen so far. Each is one `tick_ns` of the clock.
+    ticks: u64,
+    viewport: phantom.PhysicalSize,
+
+    arena: std.heap.ArenaAllocator,
+    sink: phantom.FaultSink,
+    owner: phantom.BuildOwner,
+    focus_mgr: phantom.FocusManager,
+    el: *phantom.Element,
+    canvas: phantom.Canvas,
+    surface: tui_pixels.PixelSurface,
+    /// The display list on screen now. A frame with the same list is not drawn.
+    snapshot: phantom.display_list.Snapshot,
+    dispatch: phantom.input.Dispatcher,
+    running: bool,
+
+    /// Find the display and the keyboard and mount the tree. On failure this
+    /// undoes what it did, so the caller must not call `deinit`.
+    pub fn init(self: *Session, gpa: std.mem.Allocator, root: phantom.Root, opts: Options) !void {
+        self.gpa = gpa;
+        self.opts = opts;
+        self.bs = efi.system_table.boot_services orelse return error.NoBootServices;
+        self.gop = (try self.bs.locateProtocol(Gop, null)) orelse return error.NoGraphicsOutput;
+
+        const info = self.gop.mode.info;
+        const width: u32 = info.horizontal_resolution;
+        const height: u32 = info.vertical_resolution;
+        if (width == 0 or height == 0) return error.NoGraphicsOutput;
+        self.viewport = .{ .width = @floatFromInt(width), .height = @floatFromInt(height) };
+
+        const linear_format: ?pixels.Format = switch (info.pixel_format) {
+            .red_green_blue_reserved_8_bit_per_color => .rgbx,
+            .blue_green_red_reserved_8_bit_per_color => .bgrx,
+            else => null,
+        };
+        const fb_base = self.gop.mode.frame_buffer_base;
+        self.output = if (linear_format != null and fb_base != 0) .{ .linear = .{
+            .base = @as([*]u8, @ptrFromInt(fb_base))[0..self.gop.mode.frame_buffer_size],
+            .stride = info.pixels_per_scan_line,
+            .format = linear_format.?,
+        } } else .{ .blt = try gpa.alloc(Gop.BltPixel, @as(usize, width) * height) };
+        errdefer if (self.output == .blt) gpa.free(self.output.blt);
+
+        self.input = findInput(self.bs);
+        self.timer = try self.bs.createEvent(.{ .timer = true }, .{});
+        errdefer self.bs.closeEvent(self.timer) catch {};
+        try self.bs.setTimer(self.timer, .periodic, tick_ns / 100);
+        self.ticks = 0;
+
+        self.arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer self.arena.deinit();
+        self.sink = .{ .diagnostics = opts.diagnostics };
+        self.owner = .{ .gpa = gpa, .sink = &self.sink, .io = std.Io.failing };
+        errdefer self.owner.deinit();
+
+        _ = try phantom.View.open(&self.owner, .{
+            .title = opts.title,
+            .size = .{ .width = self.viewport.width, .height = self.viewport.height },
+        });
+        const view = self.owner.activeView().?;
+
+        // The tree calls back into the focus manager when it comes down, so the
+        // manager must outlive it.
+        self.focus_mgr = .{};
+        errdefer self.focus_mgr.deinit(gpa);
+        self.owner.focus = &self.focus_mgr;
+
+        var bctx = phantom.BuildContext{ .arena = self.arena.allocator(), .owner = &self.owner };
+        const root_widget = root.call(&bctx);
+        var mq = phantom.MediaQuery{ .data = &view.metrics, .child = root_widget };
+        self.el = if (self.sink.ok())
+            try mq.widget().mount(&bctx, null)
+        else eb: {
+            const errbox = phantom.ErrorBox{};
+            break :eb try errbox.widget().mount(&bctx, null);
+        };
+        errdefer self.el.deinit(gpa);
+
+        self.canvas = phantom.Canvas.init(gpa);
+        self.canvas.sink = &self.sink;
+        errdefer self.canvas.deinit();
+
+        self.surface = try tui_pixels.PixelSurface.init(gpa, std.Io.failing, width, height);
+        errdefer self.surface.deinit();
+        self.owner.render_device = .{ .device_ptr = &self.surface.device, .context_ptr = &self.surface.ctx };
+        self.snapshot = .{};
+
+        self.dispatch = .{};
+        self.owner.dispatcher = &self.dispatch;
+        self.running = true;
+    }
+
+    /// The tree comes down before the focus manager, see `init`.
+    pub fn deinit(self: *Session) void {
+        self.snapshot.deinit(self.gpa);
+        self.surface.deinit();
+        self.canvas.deinit();
+        self.el.deinit(self.gpa);
+        self.focus_mgr.deinit(self.gpa);
+        self.owner.deinit();
+        self.arena.deinit();
+        self.bs.closeEvent(self.timer) catch {};
+        if (self.output == .blt) self.gpa.free(self.output.blt);
+        self.* = undefined;
+    }
+
+    /// Draw one frame, then sleep until the next tick or key, then dispatch the
+    /// keys. Returns false once the session has stopped.
+    pub fn step(self: *Session) !bool {
+        if (!self.running) return false;
+        try self.renderFrame();
+        try self.wait();
+        self.pumpInput();
+        return self.running;
+    }
+
+    /// Stop at the end of the current step.
+    pub fn requestStop(self: *Session) void {
+        self.running = false;
+    }
+
+    /// Draw the next frame even when the display list did not change.
+    pub fn invalidate(self: *Session) void {
+        self.snapshot.reset();
+    }
+
+    /// The session clock in nanoseconds. A periodic timer signal does not
+    /// queue, so the clock runs slow while a frame takes longer than a tick.
+    pub fn now(self: *const Session) phantom.Scheduler.Nanos {
+        return @as(phantom.Scheduler.Nanos, self.ticks) * tick_ns;
+    }
+
+    fn wait(self: *Session) !void {
+        var events: [2]efi.Event = undefined;
+        events[0] = self.timer;
+        var n: usize = 1;
+        if (self.input.event()) |e| {
+            events[1] = e;
+            n = 2;
+        }
+        _, const index = try self.bs.waitForEvent(events[0..n]);
+        if (index == 0) self.ticks += 1;
+    }
+
+    fn renderFrame(self: *Session) !void {
+        var bctx = phantom.BuildContext{ .arena = self.arena.allocator(), .owner = &self.owner };
+        self.owner.scheduler.tick(self.now());
+        self.owner.flushDirty(&bctx);
+        try self.focus_mgr.collect(self.gpa, self.el);
+
+        self.canvas.clear();
+        const ro = self.el.renderObject() orelse return error.NoRootRenderObject;
+        _ = ro.layout(phantom.BoxConstraints.tightScaled(self.viewport, 1.0));
+        try self.focus_mgr.paintWithPopup(ro, &self.canvas, self.owner.popup);
+
+        if (try self.snapshot.differs(self.gpa, self.canvas.list)) {
+            const rgba = try self.surface.renderFrame(self.canvas.list, phantom.ColorScheme.tokyoNight().bg);
+            try self.present(rgba);
+        }
+        _ = self.arena.reset(.retain_capacity);
+    }
+
+    fn present(self: *Session, rgba: []const u8) !void {
+        const width: usize = self.surface.width;
+        const height: usize = self.surface.height;
+        switch (self.output) {
+            .linear => |fb| pixels.convertSurface(fb.base, fb.stride, rgba, width, height, fb.format),
+            .blt => |buf| {
+                pixels.convertSurface(std.mem.sliceAsBytes(buf), width, rgba, width, height, .bgrx);
+                try self.gop.blt(buf.ptr, .blt_buffer_to_video, 0, 0, 0, 0, width, height, 0);
+            },
+        }
+    }
+
+    fn pumpInput(self: *Session) void {
+        var text_buf: [4]u8 = undefined;
+        while (true) {
+            const scan = self.input.read() catch |err| {
+                // The loop goes on, so a later key can still arrive.
+                self.diagnostic("uefi key read failed: {t}\n", .{err});
+                self.sink.report(.protocol, "uefi key read failed");
+                return;
+            } orelse return;
+            const ev = keys.toKeyEvent(scan, &text_buf) orelse continue;
+            _ = self.focus_mgr.dispatch(ev);
+        }
+    }
+
+    fn diagnostic(self: *Session, comptime fmt: []const u8, args: anytype) void {
+        const w = self.sink.diagnostics orelse return;
+        w.print(fmt, args) catch {};
+        w.flush() catch {};
+    }
+};
+
+fn findInput(bs: *BootServices) Input {
+    const st = efi.system_table;
+    if (st.console_in_handle) |handle| {
+        if (bs.handleProtocol(TextInputEx, handle) catch null) |ex| return .{ .ex = ex };
+    }
+    if (st.con_in) |simple| return .{ .simple = simple };
+    return .none;
+}
