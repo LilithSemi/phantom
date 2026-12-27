@@ -21,6 +21,25 @@ const left_alt: u32 = 0x20;
 const right_logo: u32 = 0x40;
 const left_logo: u32 = 0x80;
 
+/// What a hook did with a key.
+pub const Verdict = enum { ignored, handled, quit };
+
+/// Sees a key before the widgets.
+pub const Hook = *const fn (ctx: ?*anyopaque, key: input.KeyEvent) Verdict;
+
+pub const Route = enum { hook, quit, widgets };
+
+/// Give the key to the hook first. A key that the hook handles or quits on does
+/// not go to the widgets.
+pub fn route(hook: ?Hook, ctx: ?*anyopaque, key: input.KeyEvent) Route {
+    const f = hook orelse return .widgets;
+    return switch (f(ctx, key)) {
+        .ignored => .widgets,
+        .handled => .hook,
+        .quit => .quit,
+    };
+}
+
 pub fn mods(shift_state: u32) input.Mods {
     if (shift_state & shift_valid == 0) return .{};
     return .{
@@ -193,4 +212,42 @@ test "an unknown scan code with no unicode char gives null" {
     var buf: [4]u8 = undefined;
     try testing.expectEqual(null, toKeyEvent(.{ .scan_code = 0x68 }, &buf));
     try testing.expectEqual(null, toKeyEvent(.{}, &buf));
+}
+
+const HookProbe = struct {
+    calls: u32 = 0,
+    take: Verdict,
+    last: ?Keysym = null,
+
+    fn hook(ctx: ?*anyopaque, key: input.KeyEvent) Verdict {
+        const self: *HookProbe = @ptrCast(@alignCast(ctx.?));
+        self.calls += 1;
+        self.last = key.keysym;
+        return self.take;
+    }
+};
+
+test "with no hook every key goes to the widgets" {
+    try testing.expectEqual(Route.widgets, route(null, null, .{ .keysym = .tab }));
+}
+
+test "a key the hook uses does not go to the widgets" {
+    var probe: HookProbe = .{ .take = .handled };
+    const plus = Keysym.fromCodepoint('+');
+    try testing.expectEqual(Route.hook, route(HookProbe.hook, &probe, .{ .keysym = plus, .text = "+" }));
+    try testing.expectEqual(1, probe.calls);
+    try testing.expectEqual(plus, probe.last.?);
+}
+
+test "a key the hook refuses goes to the widgets after the hook sees it" {
+    var probe: HookProbe = .{ .take = .ignored };
+    try testing.expectEqual(Route.widgets, route(HookProbe.hook, &probe, .{ .keysym = .enter }));
+    try testing.expectEqual(1, probe.calls);
+    try testing.expectEqual(Keysym.enter, probe.last.?);
+}
+
+test "a hook can end the session" {
+    var probe: HookProbe = .{ .take = .quit };
+    try testing.expectEqual(Route.quit, route(HookProbe.hook, &probe, .{ .keysym = .escape }));
+    try testing.expectEqual(1, probe.calls);
 }

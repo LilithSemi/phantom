@@ -207,6 +207,15 @@ test "Android foreground service types carry their manifest names and permission
 /// `prerender_routes` writes.
 pub const UrlStrategy = enum { hash, path };
 
+pub const UefiEntry = union(enum) {
+    /// Phantom writes the entry, which runs `root` with `phantom.Uefi.run`.
+    generated,
+    /// The root source of the image. It declares `main` and calls
+    /// `phantom.Uefi.run` itself. It can import `phantom`, `uefi`,
+    /// `app_options` (id and title), `imports`, and `app_root` when `root` is set.
+    own_main: std.Build.LazyPath,
+};
+
 pub const AppOptions = struct {
     id: []const u8,
     /// The binary name. Defaults to the last dotted segment of `id`. Set this
@@ -228,7 +237,11 @@ pub const AppOptions = struct {
     title: ?[]const u8 = null,
     /// Open the native window fullscreen. Other targets ignore this flag.
     fullscreen: bool = false,
-    root: std.Build.LazyPath,
+    /// The source that exposes `root(*BuildContext) Widget`. Every target needs
+    /// it, except a UEFI app with `uefi_entry.own_main`.
+    root: ?std.Build.LazyPath = null,
+    /// The entry of a UEFI app. Other targets ignore it.
+    uefi_entry: UefiEntry = .generated,
     /// More modules for the app root. Build them for `target`, or for
     /// wasm32-freestanding on the web. Each module that has no `phantom` import
     /// gets the phantom module of this build. On the web, `addApp` makes that

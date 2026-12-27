@@ -22,11 +22,21 @@ pub const Options = struct {
     /// Where recovered faults go. Null drops them. The console output can draw
     /// on the same screen as the GOP, so the session does not open it itself.
     diagnostics: ?*std.Io.Writer = null,
+    /// Sees each key before the widgets. `.handled` keeps the key from the
+    /// widgets and the session calls `Session.invalidate`. Use it to change a
+    /// model that the widgets read: change the model here and return `.handled`,
+    /// and the next frame shows the change. `.quit` ends the session, so `run`
+    /// returns. `.ignored` sends the key to the widgets.
+    on_key: ?*const fn (ctx: ?*anyopaque, key: phantom.input.KeyEvent) KeyVerdict = null,
+    on_key_ctx: ?*anyopaque = null,
 };
+
+pub const KeyVerdict = keys.Verdict;
 
 pub const Uefi = struct {
     /// Run the tree until the session stops. The app owns the firmware for as
-    /// long as this runs.
+    /// long as this runs. Without a GOP this returns `error.NoGraphicsOutput`
+    /// before the first frame.
     pub fn run(gpa: std.mem.Allocator, root: phantom.Root, opts: Options) !void {
         var session: Session = undefined;
         try session.init(gpa, root, opts);
@@ -98,6 +108,11 @@ pub const Session = struct {
     ticks: u64,
     counter: ?Counter,
     viewport: phantom.PhysicalSize,
+    root: phantom.Root,
+    /// True when `el` is the tree of `root` and not an error box.
+    mounted: bool,
+    /// The next frame builds the tree again from `root`.
+    stale: bool,
 
     arena: std.heap.ArenaAllocator,
     sink: phantom.FaultSink,
@@ -166,7 +181,10 @@ pub const Session = struct {
         var bctx = phantom.BuildContext{ .arena = self.arena.allocator(), .owner = &self.owner };
         const root_widget = root.call(&bctx);
         var mq = phantom.MediaQuery{ .data = &view.metrics, .child = root_widget };
-        self.el = if (self.sink.ok())
+        self.root = root;
+        self.mounted = self.sink.ok();
+        self.stale = false;
+        self.el = if (self.mounted)
             try mq.widget().mount(&bctx, null)
         else eb: {
             const errbox = phantom.ErrorBox{};
@@ -217,8 +235,11 @@ pub const Session = struct {
         self.running = false;
     }
 
-    /// Draw the next frame even when the display list did not change.
+    /// Build the tree again from the root and draw the next frame, also when
+    /// the display list does not change. Call it after a change to a model
+    /// that the widgets read.
     pub fn invalidate(self: *Session) void {
+        self.stale = true;
         self.snapshot.reset();
     }
 
@@ -245,6 +266,10 @@ pub const Session = struct {
     fn renderFrame(self: *Session) !void {
         var bctx = phantom.BuildContext{ .arena = self.arena.allocator(), .owner = &self.owner };
         self.owner.scheduler.tick(self.now());
+        if (self.stale) {
+            self.stale = false;
+            self.rebuildRoot(&bctx);
+        }
         self.owner.flushDirty(&bctx);
         try self.focus_mgr.collect(self.gpa, self.el);
 
@@ -282,8 +307,27 @@ pub const Session = struct {
                 return;
             } orelse return;
             const ev = keys.toKeyEvent(scan, &text_buf) orelse continue;
-            _ = self.focus_mgr.dispatch(ev);
+            switch (keys.route(self.opts.on_key, self.opts.on_key_ctx, ev)) {
+                .hook => self.invalidate(),
+                .quit => {
+                    self.requestStop();
+                    return;
+                },
+                .widgets => _ = self.focus_mgr.dispatch(ev),
+            }
         }
+    }
+
+    /// A stateful widget below the root builds again in this update, so it
+    /// reads the model again.
+    fn rebuildRoot(self: *Session, bctx: *phantom.BuildContext) void {
+        if (!self.mounted) return;
+        const view = self.owner.activeView() orelse return;
+        var mq = phantom.MediaQuery{ .data = &view.metrics, .child = self.root.call(bctx) };
+        mq.widget().update(self.el, bctx) catch |err| {
+            self.diagnostic("uefi root build failed: {t}\n", .{err});
+            self.sink.report(.build_failed, "uefi root build failed");
+        };
     }
 
     fn diagnostic(self: *Session, comptime fmt: []const u8, args: anytype) void {

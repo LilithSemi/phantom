@@ -17,18 +17,25 @@ const phantom_font_dir = "fonts/";
 /// The plain page shell in every web dist. See `WebDist.shell`.
 const shell_file = "shell.html";
 
+const missing_root = "phantom.addApp: set root. Only a UEFI app with uefi_entry.own_main can omit it";
+
+pub const UefiEntry = appmeta.UefiEntry;
+
 pub fn addApp(b: *std.Build, phantom_dep: *std.Build.Dependency, opts: appmeta.AppOptions) *std.Build.Step {
     const t = opts.target.result;
     const phantom_mod = phantom_dep.module("phantom");
 
+    if (t.os.tag == .uefi) {
+        return addUefiApp(b, phantom_dep, opts).step;
+    }
+    if (opts.root == null) {
+        return &b.addFail(missing_root).step;
+    }
     if (t.abi.isAndroid()) {
         return addAndroidApp(b, phantom_dep, phantom_mod, opts);
     }
     if (t.cpu.arch == .wasm32) {
         return addWebApp(b, phantom_dep, opts); // Task C5
-    }
-    if (t.os.tag == .uefi) {
-        return addUefiApp(b, phantom_dep, phantom_mod, opts);
     }
     const desktop_ok = switch (t.os.tag) {
         // Linux gets the window path and the terminal path.
@@ -42,7 +49,7 @@ pub fn addApp(b: *std.Build, phantom_dep: *std.Build.Dependency, opts: appmeta.A
     }
 
     // App root module (the consumer's source exposing `root(*BuildContext) Widget`).
-    const app_mod = b.createModule(.{ .root_source_file = opts.root, .target = opts.target, .optimize = opts.optimize });
+    const app_mod = b.createModule(.{ .root_source_file = opts.root.?, .target = opts.target, .optimize = opts.optimize });
     app_mod.addImport("phantom", phantom_mod);
     addAppImports(app_mod, phantom_mod, opts.imports);
 
@@ -125,29 +132,50 @@ pub fn addApp(b: *std.Build, phantom_dep: *std.Build.Dependency, opts: appmeta.A
     return step;
 }
 
+/// A UEFI app as build outputs.
+pub const UefiApp = struct {
+    /// `app-<id>`. It installs `efi` as `bin/<id>.efi`.
+    step: *std.Build.Step,
+    /// The `<id>.efi` image.
+    efi: std.Build.LazyPath,
+};
+
 /// Build `<id>.efi` for a UEFI target. Zig cannot link a riscv64 PE, so riscv64
 /// links a static PIE ELF and elf2efi from uefi.zig writes the PE.
-fn addUefiApp(b: *std.Build, phantom_dep: *std.Build.Dependency, phantom_mod: *std.Build.Module, opts: appmeta.AppOptions) *std.Build.Step {
+pub fn addUefiApp(b: *std.Build, phantom_dep: *std.Build.Dependency, opts: appmeta.AppOptions) UefiApp {
     const step = b.step(b.fmt("app-{s}", .{opts.id}), b.fmt("Package {s} (UEFI)", .{opts.id}));
+    const efi_name = b.fmt("{s}.efi", .{opts.id});
+    if (opts.target.result.os.tag != .uefi) {
+        return uefiFail(b, step, efi_name, "phantom.addUefiApp: the target os must be uefi");
+    }
+    if (opts.uefi_entry == .generated and opts.root == null) {
+        return uefiFail(b, step, efi_name, missing_root);
+    }
     const riscv = opts.target.result.cpu.arch == .riscv64;
     const target = if (riscv) blk: {
         var query = opts.target.query;
         query.ofmt = .elf;
         break :blk b.resolveTargetQuery(query);
     } else opts.target;
+    // Null only on the first configure. The build runner then fetches the
+    // package and configures again, so the placeholder is never built.
     const uefi_dep = phantom_dep.builder.lazyDependency("uefi", .{
         .target = target,
         .optimize = opts.optimize,
-    }) orelse return step;
+    }) orelse return .{ .step = step, .efi = b.addWriteFiles().getDirectory().path(b, efi_name) };
+    const phantom_mod = phantom_dep.module("phantom");
 
-    const app_mod = b.createModule(.{
-        .root_source_file = opts.root,
-        .target = target,
-        .optimize = opts.optimize,
-        .single_threaded = true,
-    });
-    app_mod.addImport("phantom", phantom_mod);
-    addAppImports(app_mod, phantom_mod, opts.imports);
+    const app_mod: ?*std.Build.Module = if (opts.root) |root| blk: {
+        const mod = b.createModule(.{
+            .root_source_file = root,
+            .target = target,
+            .optimize = opts.optimize,
+            .single_threaded = true,
+        });
+        mod.addImport("phantom", phantom_mod);
+        addAppImports(mod, phantom_mod, opts.imports);
+        break :blk mod;
+    } else null;
 
     // The firmware gives no threads and no files, so the debug io must not
     // try to start them.
@@ -173,27 +201,31 @@ fn addUefiApp(b: *std.Build, phantom_dep: *std.Build.Dependency, phantom_mod: *s
         \\    return .success;
         \\}
     ;
-    const entry = b.addWriteFiles().add("main.zig", entry_src);
+    const entry = switch (opts.uefi_entry) {
+        .generated => b.addWriteFiles().add("main.zig", entry_src),
+        .own_main => |main| main,
+    };
     const uefi_options = b.addOptions();
     uefi_options.addOption([]const u8, "id", opts.id);
     uefi_options.addOption([]const u8, "title", opts.title orelse opts.name.default);
+    const exe_mod = b.createModule(.{
+        .root_source_file = entry,
+        .target = target,
+        .optimize = opts.optimize,
+        .single_threaded = true,
+        .imports = &.{
+            .{ .name = "uefi", .module = uefi_dep.module("uefi") },
+            .{ .name = "phantom", .module = phantom_mod },
+            .{ .name = "app_options", .module = uefi_options.createModule() },
+        },
+    });
+    if (app_mod) |mod| exe_mod.addImport("app_root", mod);
+    if (opts.uefi_entry == .own_main) addAppImports(exe_mod, phantom_mod, opts.imports);
     const exe = b.addExecutable(.{
         .name = execName(b, opts.id, opts.exec_name),
-        .root_module = b.createModule(.{
-            .root_source_file = entry,
-            .target = target,
-            .optimize = opts.optimize,
-            .single_threaded = true,
-            .imports = &.{
-                .{ .name = "uefi", .module = uefi_dep.module("uefi") },
-                .{ .name = "phantom", .module = phantom_mod },
-                .{ .name = "app_root", .module = app_mod },
-                .{ .name = "app_options", .module = uefi_options.createModule() },
-            },
-        }),
+        .root_module = exe_mod,
     });
 
-    const efi_name = b.fmt("{s}.efi", .{opts.id});
     const efi = if (riscv) blk: {
         exe.pie = true;
         exe.entry = .{ .symbol_name = "EfiMain" };
@@ -202,7 +234,16 @@ fn addUefiApp(b: *std.Build, phantom_dep: *std.Build.Dependency, phantom_mod: *s
         break :blk convert.addOutputFileArg(efi_name);
     } else exe.getEmittedBin();
     step.dependOn(&b.addInstallFileWithDir(efi, .bin, efi_name).step);
-    return step;
+    return .{ .step = step, .efi = efi };
+}
+
+/// A step and an image that fail with `msg` when something builds them.
+fn uefiFail(b: *std.Build, step: *std.Build.Step, efi_name: []const u8, msg: []const u8) UefiApp {
+    const fail = b.addFail(msg);
+    step.dependOn(&fail.step);
+    const files = b.addWriteFiles();
+    files.step.dependOn(&fail.step);
+    return .{ .step = step, .efi = files.getDirectory().path(b, efi_name) };
 }
 
 /// Compile an application's Zig root into the shared library an Android host
@@ -225,7 +266,7 @@ fn addAndroidApp(b: *std.Build, phantom_dep: *std.Build.Dependency, phantom_mod:
         else
             return &b.addFail("phantom.addApp: set ANDROID_NDK_ROOT or -Dandroid-ndk=/path/to/ndk").step;
     const app_mod = b.createModule(.{
-        .root_source_file = opts.root,
+        .root_source_file = opts.root.?,
         .target = opts.target,
         .optimize = opts.optimize,
     });
@@ -617,6 +658,10 @@ pub fn addWebDist(b: *std.Build, phantom_dep: *std.Build.Dependency, opts: appme
         )).step);
         return .{ .dir = dist.getDirectory(), .files = &.{}, .shell = dist.getDirectory().path(b, shell_file) };
     };
+    if (opts.root == null) {
+        dist.step.dependOn(&b.addFail(missing_root).step);
+        return .{ .dir = dist.getDirectory(), .files = &.{}, .shell = dist.getDirectory().path(b, shell_file) };
+    }
 
     // wasm32-freestanding target: no prism/lattice imported so the pure-Zig web
     // decls (web.init / web.WebApp, backend.dom) are analyzed without triggering
@@ -645,7 +690,7 @@ pub fn addWebDist(b: *std.Build, phantom_dep: *std.Build.Dependency, opts: appme
 
     // App root module: the consumer's root_source_file built for wasm32.
     const app_mod = b.createModule(.{
-        .root_source_file = opts.root,
+        .root_source_file = opts.root.?,
         .target = wasm_target,
         .optimize = opts.optimize,
     });
@@ -832,7 +877,7 @@ fn addHostExe(
         .optimize = opts.optimize,
     }).module("chorus"));
     const app_mod = b.createModule(.{
-        .root_source_file = opts.root,
+        .root_source_file = opts.root.?,
         .target = host,
         .optimize = opts.optimize,
     });
