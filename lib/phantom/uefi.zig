@@ -3,6 +3,7 @@
 const std = @import("std");
 const phantom = @import("../phantom.zig");
 const tui_pixels = @import("backend/tui_pixels.zig");
+const damage = @import("backend/damage.zig");
 pub const pixels = @import("uefi/pixels.zig");
 pub const keys = @import("uefi/keys.zig");
 
@@ -23,7 +24,7 @@ pub const Options = struct {
     /// on the same screen as the GOP, so the session does not open it itself.
     diagnostics: ?*std.Io.Writer = null,
     /// Sees each key before the widgets. `.handled` keeps the key from the
-    /// widgets and the session calls `Session.invalidate`. Use it to change a
+    /// widgets and the next frame builds the tree again. Use it to change a
     /// model that the widgets read: change the model here and return `.handled`,
     /// and the next frame shows the change. `.quit` ends the session, so `run`
     /// returns. `.ignored` sends the key to the widgets.
@@ -123,6 +124,12 @@ pub const Session = struct {
     surface: tui_pixels.PixelSurface,
     /// The display list on screen now. A frame with the same list is not drawn.
     snapshot: phantom.display_list.Snapshot,
+    /// Where each primitive of `snapshot` draws.
+    shown: std.ArrayList(damage.Footprint),
+    /// Where each primitive of the frame in progress draws.
+    next: std.ArrayList(damage.Footprint),
+    /// The pixels the frame in progress changes, or null for none.
+    changed: ?pixels.Rect,
     dispatch: phantom.input.Dispatcher,
     running: bool,
 
@@ -200,6 +207,10 @@ pub const Session = struct {
         errdefer self.surface.deinit();
         self.owner.render_device = .{ .device_ptr = &self.surface.device, .context_ptr = &self.surface.ctx };
         self.snapshot = .{};
+        self.shown = .empty;
+        self.next = .empty;
+        self.changed = null;
+        self.surface.backend.retain = .{ .footprints = &self.next, .ctx = self, .damage = onDamage };
 
         self.dispatch = .{};
         self.owner.dispatcher = &self.dispatch;
@@ -209,6 +220,8 @@ pub const Session = struct {
     /// The tree comes down before the focus manager, see `init`.
     pub fn deinit(self: *Session) void {
         self.snapshot.deinit(self.gpa);
+        self.shown.deinit(self.gpa);
+        self.next.deinit(self.gpa);
         self.surface.deinit();
         self.canvas.deinit();
         self.el.deinit(self.gpa);
@@ -278,21 +291,45 @@ pub const Session = struct {
         _ = ro.layout(phantom.BoxConstraints.tightScaled(self.viewport, 1.0));
         try self.focus_mgr.paintWithPopup(ro, &self.canvas, self.owner.popup);
 
-        if (try self.snapshot.differs(self.gpa, self.canvas.list)) {
-            const rgba = try self.surface.renderFrame(self.canvas.list, phantom.ColorScheme.tokyoNight().bg);
-            try self.present(rgba);
-        }
-        _ = self.arena.reset(.retain_capacity);
+        defer _ = self.arena.reset(.retain_capacity);
+        const list = self.canvas.list;
+        if (self.snapshot.previous() != null and self.snapshot.matches(list)) return;
+        // After a failure the screen can differ from the snapshot, so the next
+        // frame draws all pixels.
+        errdefer self.snapshot.reset();
+        self.changed = null;
+        const rgba = try self.surface.renderFrame(list, phantom.ColorScheme.tokyoNight().bg);
+        if (self.changed) |rect| try self.present(rgba, rect);
+        std.mem.swap(std.ArrayList(damage.Footprint), &self.shown, &self.next);
+        try self.snapshot.capture(self.gpa, list);
     }
 
-    fn present(self: *Session, rgba: []const u8) !void {
+    /// Called by the renderer with the footprints of the frame in progress.
+    fn onDamage(ctx: *anyopaque, footprints: []const damage.Footprint) ?damage.Box {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        const full: damage.Box = .{ .x0 = 0, .y0 = 0, .x1 = @intCast(self.surface.width), .y1 = @intCast(self.surface.height) };
+        const box = if (self.snapshot.previous()) |old|
+            damage.between(old, self.shown.items, self.canvas.list.primitives.items, footprints, full) orelse return null
+        else
+            full;
+        self.changed = .{
+            .x = @intCast(box.x0),
+            .y = @intCast(box.y0),
+            .w = @intCast(box.x1 - box.x0),
+            .h = @intCast(box.y1 - box.y0),
+        };
+        return box;
+    }
+
+    /// Show the pixels of `rect`. The other pixels on screen stay as they are.
+    fn present(self: *Session, rgba: []const u8, rect: pixels.Rect) !void {
         const width: usize = self.surface.width;
-        const height: usize = self.surface.height;
         switch (self.output) {
-            .linear => |fb| pixels.convertSurface(fb.base, fb.stride, rgba, width, height, fb.format),
+            .linear => |fb| pixels.convertRect(fb.base, fb.stride, rgba, width, rect, fb.format),
             .blt => |buf| {
-                pixels.convertSurface(std.mem.sliceAsBytes(buf), width, rgba, width, height, .bgrx);
-                try self.gop.blt(buf.ptr, .blt_buffer_to_video, 0, 0, 0, 0, width, height, 0);
+                pixels.convertRect(std.mem.sliceAsBytes(buf), width, rgba, width, rect, .bgrx);
+                const delta = width * @sizeOf(Gop.BltPixel);
+                try self.gop.blt(buf.ptr, .blt_buffer_to_video, rect.x, rect.y, rect.x, rect.y, rect.w, rect.h, delta);
             },
         }
     }
@@ -308,7 +345,9 @@ pub const Session = struct {
             } orelse return;
             const ev = keys.toKeyEvent(scan, &text_buf) orelse continue;
             switch (keys.route(self.opts.on_key, self.opts.on_key_ctx, ev)) {
-                .hook => self.invalidate(),
+                // The screen still shows the snapshot, so only the
+                // primitives that change draw again.
+                .hook => self.stale = true,
                 .quit => {
                     self.requestStop();
                     return;

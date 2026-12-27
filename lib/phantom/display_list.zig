@@ -244,6 +244,8 @@ pub fn primitiveEql(a: Primitive, b: Primitive) bool {
                 std.meta.eql(x.color, y.color) and
                 std.meta.eql(x.origin, y.origin) and
                 x.ascent == y.ascent and
+                x.italic == y.italic and
+                x.underline == y.underline and
                 std.mem.eql(u8, x.text, y.text) and
                 glyphsEql(x.glyphs, y.glyphs);
         },
@@ -331,7 +333,14 @@ pub const Snapshot = struct {
         return true;
     }
 
-    fn matches(self: *const Snapshot, list: DisplayList) bool {
+    /// The captured primitives, or null when nothing is captured. The slice is
+    /// valid until the next capture.
+    pub fn previous(self: *const Snapshot) ?[]const Primitive {
+        return if (self.captured) self.prims.items else null;
+    }
+
+    /// Whether `list` draws the same as the captured primitives.
+    pub fn matches(self: *const Snapshot, list: DisplayList) bool {
         if (self.prims.items.len != list.primitives.items.len) return false;
         for (self.prims.items, list.primitives.items) |a, b| {
             if (!primitiveEql(a, b)) return false;
@@ -339,7 +348,8 @@ pub const Snapshot = struct {
         return true;
     }
 
-    fn capture(self: *Snapshot, gpa: std.mem.Allocator, list: DisplayList) !void {
+    /// Copy `list` as the captured frame.
+    pub fn capture(self: *Snapshot, gpa: std.mem.Allocator, list: DisplayList) !void {
         // Reserved up front and filled after, so appending cannot reallocate
         // part way and leave the slices rebased onto it dangling.
         var total_glyphs: usize = 0;
@@ -512,6 +522,13 @@ test "glyph positions are compared, so text that moved without changing is a dif
 
     // Same characters, laid out one pixel further along.
     glyphs[1].x = 9;
+    try std.testing.expect(try snap.differs(gpa, list));
+
+    // An underline or a slant changes the pixels. The comparison did not
+    // look at them before, so the frame was not drawn again.
+    list.primitives.items[0].text.underline = true;
+    try std.testing.expect(try snap.differs(gpa, list));
+    list.primitives.items[0].text.italic = true;
     try std.testing.expect(try snap.differs(gpa, list));
 }
 

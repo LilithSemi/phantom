@@ -422,6 +422,7 @@ test {
     _ = @import("phantom/widgets/pointer_lock.zig");
     _ = @import("phantom/tui/kitty_gfx.zig");
     _ = @import("phantom/backend/tui_pixels.zig");
+    _ = @import("phantom/backend/damage.zig");
     _ = @import("phantom/uefi/pixels.zig");
     _ = @import("phantom/uefi/keys.zig");
     _ = @import("phantom/router.zig");

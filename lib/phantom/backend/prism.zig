@@ -19,6 +19,7 @@ const image_fs_src = @embedFile("../shaders/image.frag.glsl");
 const blur_vs_src = @embedFile("../shaders/blur.vert.glsl");
 const blur_fs_src = @embedFile("../shaders/blur.frag.glsl");
 const FaultSink = @import("../FaultSink.zig");
+const damage = @import("damage.zig");
 
 /// The taps on each side of a blur pass. A wider blur spaces them out.
 const blur_taps: f32 = 7;
@@ -485,6 +486,20 @@ pub const PrismBackend = struct {
     /// correction onto whoever reads it back; `testing.zig` takes that path and
     /// inverts the row it checks at its image and text goldens instead.
     flip_y: bool = false,
+    /// Set by a host that keeps the target from one frame to the next.
+    retain: ?Retain = null,
+
+    /// `render` writes one footprint for each primitive to `footprints`, then
+    /// asks `damage` for the pixels that change. When the list has no backdrop
+    /// blur, only those pixels are cleared and drawn, and the other pixels keep
+    /// the previous frame. A blur reads the target, so a list with a blur draws
+    /// all pixels.
+    pub const Retain = struct {
+        footprints: *std.ArrayList(damage.Footprint),
+        ctx: *anyopaque,
+        /// The box of pixels that change, or null when no pixel changes.
+        damage: *const fn (ctx: *anyopaque, footprints: []const damage.Footprint) ?damage.Box,
+    };
 
     pub fn init(device: prism.Device, gpa: std.mem.Allocator) !PrismBackend {
         var cvs = try prism.glsl.compileForStageWithLayout(gpa, vs_src, .vertex);
@@ -791,221 +806,342 @@ pub const PrismBackend = struct {
         };
         var regions: std.ArrayList(Region) = .empty;
         defer regions.deinit(self.gpa);
-        for (list.primitives.items) |p| switch (p) {
-            .push_clip => |cr| {
-                try regions.append(self.gpa, .{ .scissor = batch.scissor, .offset = cur_off });
-                // The radius is dropped: a rounded scissor needs a clip term in
-                // every fragment shader, and this pass has none. The bounding
-                // rectangle still cuts a child at the boundary.
-                try batch.setScissor(intersectScissor(batch.scissor, scissorFor(cr.rect, cur_off, viewport)));
-            },
-            .push_scroll => |sr| {
-                try regions.append(self.gpa, .{ .scissor = batch.scissor, .offset = cur_off });
-                const rect = scissorFor(sr.viewport, cur_off, viewport);
-                const full = rect.x == 0 and rect.y == 0 and
-                    @as(f32, @floatFromInt(rect.width)) == viewport.width and
-                    @as(f32, @floatFromInt(rect.height)) == viewport.height;
-                if (!full) try batch.setScissor(intersectScissor(batch.scissor, rect));
-                cur_off = cur_off.add(sr.offset);
-            },
-            .pop_scroll, .pop_clip => {
-                const inherited = regions.pop() orelse Region{ .scissor = null, .offset = .zero };
-                try batch.setScissor(inherited.scissor);
-                cur_off = inherited.offset;
-            },
-            .rrect => |r| {
-                try batch.begin(.rect);
-                try appendQuad(&batch.verts, self.gpa, r, viewport, self.flip_y, cur_off);
-            },
-            .shadow => |s| {
-                try batch.begin(.rect);
-                try appendShadowQuad(&batch.verts, self.gpa, s, viewport, self.flip_y, cur_off);
-            },
-            .backdrop_blur => |b| {
-                if (self.blur and b.sigma > 0) {
-                    try self.submitBatch(ctx, target, viewport, &batch, clear);
-                    clear = null;
-                    if (!try self.drawBlur(ctx, target, viewport, b, cur_off, batch.scissor)) {
-                        self.blur = false;
-                        if (self.sink) |sink| sink.report(.blur_unsupported, "the render target cannot be read back, so a backdrop blur draws only its tint");
-                    }
-                }
-                if (b.tint.a > 0) {
+        const retain = self.retain;
+        if (retain) |r| r.footprints.clearRetainingCapacity();
+        for (list.primitives.items) |p| {
+            const verts_start = batch.verts.items.len;
+            const tverts_start = batch.tverts.items.len;
+            const prim_scissor = batch.scissor;
+            const prim_off = cur_off;
+            var blur_footprint: ?damage.Footprint = null;
+            prim: switch (p) {
+                .push_clip => |cr| {
+                    try regions.append(self.gpa, .{ .scissor = batch.scissor, .offset = cur_off });
+                    // The radius is dropped: a rounded scissor needs a clip term in
+                    // every fragment shader, and this pass has none. The bounding
+                    // rectangle still cuts a child at the boundary.
+                    try batch.setScissor(intersectScissor(batch.scissor, scissorFor(cr.rect, cur_off, viewport)));
+                },
+                .push_scroll => |sr| {
+                    try regions.append(self.gpa, .{ .scissor = batch.scissor, .offset = cur_off });
+                    const rect = scissorFor(sr.viewport, cur_off, viewport);
+                    const full = rect.x == 0 and rect.y == 0 and
+                        @as(f32, @floatFromInt(rect.width)) == viewport.width and
+                        @as(f32, @floatFromInt(rect.height)) == viewport.height;
+                    if (!full) try batch.setScissor(intersectScissor(batch.scissor, rect));
+                    cur_off = cur_off.add(sr.offset);
+                },
+                .pop_scroll, .pop_clip => {
+                    const inherited = regions.pop() orelse Region{ .scissor = null, .offset = .zero };
+                    try batch.setScissor(inherited.scissor);
+                    cur_off = inherited.offset;
+                },
+                .rrect => |r| {
                     try batch.begin(.rect);
-                    try appendQuad(&batch.verts, self.gpa, .{ .rect = b.rect, .radius = b.radius, .color = b.tint, .corners = b.corners }, viewport, self.flip_y, cur_off);
-                }
-            },
-            .image => |img_prim| {
-                const img: *image_mod.Image = @ptrCast(@alignCast(img_prim.image));
-                const tex = try self.ensureImageTexture(img) orelse continue;
-
-                // Bake the scroll offset in, exactly as appendQuad does for a rect: a
-                // ScrollView paints its child at the unscrolled offset and leaves the
-                // scroll to the backend, so an image inside the region needs the same
-                // shift a rect gets.
-                const r = img_prim.rect;
-                const x0 = r.x - cur_off.x;
-                const y0 = r.y - cur_off.y;
-                const x1 = x0 + r.width;
-                const y1 = y0 + r.height;
-                const tl = toClip(x0, y0, viewport, self.flip_y);
-                const tr = toClip(x1, y0, viewport, self.flip_y);
-                const br = toClip(x1, y1, viewport, self.flip_y);
-                const bl = toClip(x0, y1, viewport, self.flip_y);
-                const op = img_prim.opacity;
-                // Two CCW triangles: TL-TR-BR, TL-BR-BL. The image texture is uploaded
-                // row 0 first, so v=0 selects rgba row 0. V therefore grows downward with
-                // the frontend's top-left screen origin: the top of the quad gets v=0 and
-                // the bottom gets v=1. This matches the glyph atlas, which puts its v0
-                // (the smaller V) at the top of each glyph quad. An inverted V here made
-                // every image render upside down on the window surface.
-                try batch.appendImage(tex, .{
-                    .{ .x = tl[0], .y = tl[1], .u = 0, .v = 0, .r = 1, .g = 1, .b = 1, .a = op },
-                    .{ .x = tr[0], .y = tr[1], .u = 1, .v = 0, .r = 1, .g = 1, .b = 1, .a = op },
-                    .{ .x = br[0], .y = br[1], .u = 1, .v = 1, .r = 1, .g = 1, .b = 1, .a = op },
-                    .{ .x = tl[0], .y = tl[1], .u = 0, .v = 0, .r = 1, .g = 1, .b = 1, .a = op },
-                    .{ .x = br[0], .y = br[1], .u = 1, .v = 1, .r = 1, .g = 1, .b = 1, .a = op },
-                    .{ .x = bl[0], .y = bl[1], .u = 0, .v = 1, .r = 1, .g = 1, .b = 1, .a = op },
-                });
-            },
-            .texture => |texture_prim| {
-                const tex: *hal.Resource = @ptrCast(@alignCast(texture_prim.texture));
-                const r = texture_prim.rect;
-                const x0 = r.x - cur_off.x;
-                const y0 = r.y - cur_off.y;
-                const x1 = x0 + r.width;
-                const y1 = y0 + r.height;
-                const tl = toClip(x0, y0, viewport, self.flip_y);
-                const tr = toClip(x1, y0, viewport, self.flip_y);
-                const br = toClip(x1, y1, viewport, self.flip_y);
-                const bl = toClip(x0, y1, viewport, self.flip_y);
-                const op = texture_prim.opacity;
-                const tex_u0 = texture_prim.uv.x;
-                const tex_v0 = texture_prim.uv.y;
-                const tex_u1 = tex_u0 + texture_prim.uv.width;
-                const tex_v1 = tex_v0 + texture_prim.uv.height;
-                try batch.appendImage(tex, .{
-                    .{ .x = tl[0], .y = tl[1], .u = tex_u0, .v = tex_v0, .r = 1, .g = 1, .b = 1, .a = op },
-                    .{ .x = tr[0], .y = tr[1], .u = tex_u1, .v = tex_v0, .r = 1, .g = 1, .b = 1, .a = op },
-                    .{ .x = br[0], .y = br[1], .u = tex_u1, .v = tex_v1, .r = 1, .g = 1, .b = 1, .a = op },
-                    .{ .x = tl[0], .y = tl[1], .u = tex_u0, .v = tex_v0, .r = 1, .g = 1, .b = 1, .a = op },
-                    .{ .x = br[0], .y = br[1], .u = tex_u1, .v = tex_v1, .r = 1, .g = 1, .b = 1, .a = op },
-                    .{ .x = bl[0], .y = bl[1], .u = tex_u0, .v = tex_v1, .r = 1, .g = 1, .b = 1, .a = op },
-                });
-            },
-            .text => |run| {
-                try batch.begin(.text);
-                // Cast the type-erased font pointer back to the concrete type.
-                const font: *text.Font = @ptrCast(@alignCast(run.font));
-                const slant: f32 = if (run.italic and !font.isItalic()) italic_slant else 0;
-                const baseline = run.origin.y + run.ascent - cur_off.y;
-                for (run.glyphs) |g| {
-                    // A face with no glyph for this codepoint draws `.notdef`,
-                    // which is a replacement box. The bundled faces are display
-                    // faces and cover little outside ASCII, so an interface that
-                    // writes a tick or a chevron in ordinary text gets boxes here
-                    // while a terminal, drawing with its own font, gets the real
-                    // character. Standing a built-in mark in its place closes
-                    // that split: the two backends show the same thing, and the
-                    // caller writes the character it means.
-                    //
-                    // The mark goes in a square box the size of the text, resting
-                    // on the baseline. Every built-in is drawn inside a margin on
-                    // a centred grid, so that lands a tick at about cap height
-                    // and the midline dots of an ellipsis at about half of it,
-                    // which is where each belongs beside text. Layout already
-                    // reserved this codepoint's advance, so the mark drops into
-                    // the space the box would have taken and nothing shifts.
-                    if (!font.hasGlyph(g.cp)) {
-                        if (icon_builtin.iconForCodepoint(g.cp)) |id| {
-                            const side = run.size;
-                            const entry = self.ensureIcon(id, .{ .width = side, .height = side }) catch |err| switch (err) {
-                                error.AtlasFull => continue,
-                                else => return err,
-                            };
-                            if (entry.w == 0 or entry.h == 0) continue;
-                            const mark_baseline = run.origin.y + run.ascent + g.y;
-                            // The icon arm below places a bitmap at
-                            // `box_top + box_height + entry.top`. With the box
-                            // bottom on the baseline that is
-                            // `(baseline - side) + side + entry.top`, so the
-                            // side cancels and the baseline carries it.
-                            try self.appendCoverageQuad(
-                                &batch,
-                                entry,
-                                run.origin.x + g.x + @as(f32, @floatFromInt(entry.left)) - cur_off.x,
-                                mark_baseline + @as(f32, @floatFromInt(entry.top)) - cur_off.y,
-                                run.color,
-                                viewport,
-                                0,
-                                0,
-                            );
-                            continue;
+                    try appendQuad(&batch.verts, self.gpa, r, viewport, self.flip_y, cur_off);
+                },
+                .shadow => |s| {
+                    try batch.begin(.rect);
+                    try appendShadowQuad(&batch.verts, self.gpa, s, viewport, self.flip_y, cur_off);
+                },
+                .backdrop_blur => |b| {
+                    blur_footprint = .{
+                        .box = pixelBox(b.rect, cur_off, prim_scissor, viewport, 1),
+                        .offset = cur_off,
+                        .reads = if (self.blur and b.sigma > 0) pixelBox(b.rect, cur_off, null, viewport, 3 * b.sigma) else .{},
+                    };
+                    if (self.blur and b.sigma > 0) {
+                        try self.submitBatch(ctx, target, viewport, &batch, clear, null);
+                        clear = null;
+                        if (!try self.drawBlur(ctx, target, viewport, b, cur_off, batch.scissor)) {
+                            self.blur = false;
+                            if (self.sink) |sink| sink.report(.blur_unsupported, "the render target cannot be read back, so a backdrop blur draws only its tint");
                         }
                     }
-                    const entry = self.atlas.ensure(self.gpa, font, run.size, g.cp) catch |err| switch (err) {
-                        error.AtlasFull => continue,
+                    if (b.tint.a > 0) {
+                        try batch.begin(.rect);
+                        try appendQuad(&batch.verts, self.gpa, .{ .rect = b.rect, .radius = b.radius, .color = b.tint, .corners = b.corners }, viewport, self.flip_y, cur_off);
+                    }
+                },
+                .image => |img_prim| {
+                    const img: *image_mod.Image = @ptrCast(@alignCast(img_prim.image));
+                    const tex = try self.ensureImageTexture(img) orelse break :prim;
+
+                    // Bake the scroll offset in, exactly as appendQuad does for a rect: a
+                    // ScrollView paints its child at the unscrolled offset and leaves the
+                    // scroll to the backend, so an image inside the region needs the same
+                    // shift a rect gets.
+                    const r = img_prim.rect;
+                    const x0 = r.x - cur_off.x;
+                    const y0 = r.y - cur_off.y;
+                    const x1 = x0 + r.width;
+                    const y1 = y0 + r.height;
+                    const tl = toClip(x0, y0, viewport, self.flip_y);
+                    const tr = toClip(x1, y0, viewport, self.flip_y);
+                    const br = toClip(x1, y1, viewport, self.flip_y);
+                    const bl = toClip(x0, y1, viewport, self.flip_y);
+                    const op = img_prim.opacity;
+                    // Two CCW triangles: TL-TR-BR, TL-BR-BL. The image texture is uploaded
+                    // row 0 first, so v=0 selects rgba row 0. V therefore grows downward with
+                    // the frontend's top-left screen origin: the top of the quad gets v=0 and
+                    // the bottom gets v=1. This matches the glyph atlas, which puts its v0
+                    // (the smaller V) at the top of each glyph quad. An inverted V here made
+                    // every image render upside down on the window surface.
+                    try batch.appendImage(tex, .{
+                        .{ .x = tl[0], .y = tl[1], .u = 0, .v = 0, .r = 1, .g = 1, .b = 1, .a = op },
+                        .{ .x = tr[0], .y = tr[1], .u = 1, .v = 0, .r = 1, .g = 1, .b = 1, .a = op },
+                        .{ .x = br[0], .y = br[1], .u = 1, .v = 1, .r = 1, .g = 1, .b = 1, .a = op },
+                        .{ .x = tl[0], .y = tl[1], .u = 0, .v = 0, .r = 1, .g = 1, .b = 1, .a = op },
+                        .{ .x = br[0], .y = br[1], .u = 1, .v = 1, .r = 1, .g = 1, .b = 1, .a = op },
+                        .{ .x = bl[0], .y = bl[1], .u = 0, .v = 1, .r = 1, .g = 1, .b = 1, .a = op },
+                    });
+                },
+                .texture => |texture_prim| {
+                    const tex: *hal.Resource = @ptrCast(@alignCast(texture_prim.texture));
+                    const r = texture_prim.rect;
+                    const x0 = r.x - cur_off.x;
+                    const y0 = r.y - cur_off.y;
+                    const x1 = x0 + r.width;
+                    const y1 = y0 + r.height;
+                    const tl = toClip(x0, y0, viewport, self.flip_y);
+                    const tr = toClip(x1, y0, viewport, self.flip_y);
+                    const br = toClip(x1, y1, viewport, self.flip_y);
+                    const bl = toClip(x0, y1, viewport, self.flip_y);
+                    const op = texture_prim.opacity;
+                    const tex_u0 = texture_prim.uv.x;
+                    const tex_v0 = texture_prim.uv.y;
+                    const tex_u1 = tex_u0 + texture_prim.uv.width;
+                    const tex_v1 = tex_v0 + texture_prim.uv.height;
+                    try batch.appendImage(tex, .{
+                        .{ .x = tl[0], .y = tl[1], .u = tex_u0, .v = tex_v0, .r = 1, .g = 1, .b = 1, .a = op },
+                        .{ .x = tr[0], .y = tr[1], .u = tex_u1, .v = tex_v0, .r = 1, .g = 1, .b = 1, .a = op },
+                        .{ .x = br[0], .y = br[1], .u = tex_u1, .v = tex_v1, .r = 1, .g = 1, .b = 1, .a = op },
+                        .{ .x = tl[0], .y = tl[1], .u = tex_u0, .v = tex_v0, .r = 1, .g = 1, .b = 1, .a = op },
+                        .{ .x = br[0], .y = br[1], .u = tex_u1, .v = tex_v1, .r = 1, .g = 1, .b = 1, .a = op },
+                        .{ .x = bl[0], .y = bl[1], .u = tex_u0, .v = tex_v1, .r = 1, .g = 1, .b = 1, .a = op },
+                    });
+                },
+                .text => |run| {
+                    try batch.begin(.text);
+                    // Cast the type-erased font pointer back to the concrete type.
+                    const font: *text.Font = @ptrCast(@alignCast(run.font));
+                    const slant: f32 = if (run.italic and !font.isItalic()) italic_slant else 0;
+                    const baseline = run.origin.y + run.ascent - cur_off.y;
+                    for (run.glyphs) |g| {
+                        // A face with no glyph for this codepoint draws `.notdef`,
+                        // which is a replacement box. The bundled faces are display
+                        // faces and cover little outside ASCII, so an interface that
+                        // writes a tick or a chevron in ordinary text gets boxes here
+                        // while a terminal, drawing with its own font, gets the real
+                        // character. Standing a built-in mark in its place closes
+                        // that split: the two backends show the same thing, and the
+                        // caller writes the character it means.
+                        //
+                        // The mark goes in a square box the size of the text, resting
+                        // on the baseline. Every built-in is drawn inside a margin on
+                        // a centred grid, so that lands a tick at about cap height
+                        // and the midline dots of an ellipsis at about half of it,
+                        // which is where each belongs beside text. Layout already
+                        // reserved this codepoint's advance, so the mark drops into
+                        // the space the box would have taken and nothing shifts.
+                        if (!font.hasGlyph(g.cp)) {
+                            if (icon_builtin.iconForCodepoint(g.cp)) |id| {
+                                const side = run.size;
+                                const entry = self.ensureIcon(id, .{ .width = side, .height = side }) catch |err| switch (err) {
+                                    error.AtlasFull => continue,
+                                    else => return err,
+                                };
+                                if (entry.w == 0 or entry.h == 0) continue;
+                                const mark_baseline = run.origin.y + run.ascent + g.y;
+                                // The icon arm below places a bitmap at
+                                // `box_top + box_height + entry.top`. With the box
+                                // bottom on the baseline that is
+                                // `(baseline - side) + side + entry.top`, so the
+                                // side cancels and the baseline carries it.
+                                try self.appendCoverageQuad(
+                                    &batch,
+                                    entry,
+                                    run.origin.x + g.x + @as(f32, @floatFromInt(entry.left)) - cur_off.x,
+                                    mark_baseline + @as(f32, @floatFromInt(entry.top)) - cur_off.y,
+                                    run.color,
+                                    viewport,
+                                    0,
+                                    0,
+                                );
+                                continue;
+                            }
+                        }
+                        const entry = self.atlas.ensure(self.gpa, font, run.size, g.cp) catch |err| switch (err) {
+                            error.AtlasFull => continue,
+                            else => return err,
+                        };
+                        // Skip zero-size glyphs (whitespace, missing).
+                        if (entry.w == 0 or entry.h == 0) continue;
+                        // Compute the device-pixel quad for this glyph bitmap.
+                        // The glyph bitmap's top-left in device pixels:
+                        //   x = run.origin.x + g.x + entry.left  (left bearing in device px)
+                        //   y = run.origin.y + g.y + entry.top   (top is negative above baseline
+                        //       in the phantom rasterizer: min_y after Y-flip, so adding it
+                        //       moves the quad up toward the cap height)
+                        // Glyph x/y are baseline-relative; the baseline sits at
+                        // origin.y + ascent (origin is the run's top-left).
+                        const gx: f32 = run.origin.x + g.x + @as(f32, @floatFromInt(entry.left)) - cur_off.x;
+                        const gy: f32 = run.origin.y + run.ascent + g.y + @as(f32, @floatFromInt(entry.top)) - cur_off.y;
+                        try self.appendCoverageQuad(&batch, entry, gx, gy, run.color, viewport, slant, baseline);
+                    }
+                    if (run.underline and run.glyphs.len > 0) {
+                        const last = run.glyphs[run.glyphs.len - 1];
+                        const width = last.x + font.advance(last.cp, run.size);
+                        const thick = @max(1, @round(run.size / 16));
+                        try batch.begin(.rect);
+                        try appendQuad(&batch.verts, self.gpa, .{
+                            .rect = .{
+                                .x = run.origin.x,
+                                .y = run.origin.y + run.ascent + @max(1, @round(run.size / 12)),
+                                .width = width,
+                                .height = thick,
+                            },
+                            .radius = 0,
+                            .color = run.color,
+                        }, viewport, self.flip_y, cur_off);
+                    }
+                },
+                .icon => |ic| {
+                    // An icon quad is a glyph quad: coverage in the same atlas, the
+                    // same pipeline, the same tint by vertex color. So it joins the
+                    // open text run rather than opening a pass of its own, which
+                    // would reorder it past everything else in the list.
+                    try batch.begin(.text);
+                    const entry = self.ensureIcon(ic.id, ic.size) catch |err| switch (err) {
+                        error.AtlasFull => break :prim,
                         else => return err,
                     };
-                    // Skip zero-size glyphs (whitespace, missing).
-                    if (entry.w == 0 or entry.h == 0) continue;
-                    // Compute the device-pixel quad for this glyph bitmap.
-                    // The glyph bitmap's top-left in device pixels:
-                    //   x = run.origin.x + g.x + entry.left  (left bearing in device px)
-                    //   y = run.origin.y + g.y + entry.top   (top is negative above baseline
-                    //       in the phantom rasterizer: min_y after Y-flip, so adding it
-                    //       moves the quad up toward the cap height)
-                    // Glyph x/y are baseline-relative; the baseline sits at
-                    // origin.y + ascent (origin is the run's top-left).
-                    const gx: f32 = run.origin.x + g.x + @as(f32, @floatFromInt(entry.left)) - cur_off.x;
-                    const gy: f32 = run.origin.y + run.ascent + g.y + @as(f32, @floatFromInt(entry.top)) - cur_off.y;
-                    try self.appendCoverageQuad(&batch, entry, gx, gy, run.color, viewport, slant, baseline);
-                }
-                if (run.underline and run.glyphs.len > 0) {
-                    const last = run.glyphs[run.glyphs.len - 1];
-                    const width = last.x + font.advance(last.cp, run.size);
-                    const thick = @max(1, @round(run.size / 16));
-                    try batch.begin(.rect);
-                    try appendQuad(&batch.verts, self.gpa, .{
-                        .rect = .{
-                            .x = run.origin.x,
-                            .y = run.origin.y + run.ascent + @max(1, @round(run.size / 12)),
-                            .width = width,
-                            .height = thick,
-                        },
-                        .radius = 0,
-                        .color = run.color,
-                    }, viewport, self.flip_y, cur_off);
-                }
-            },
-            .icon => |ic| {
-                // An icon quad is a glyph quad: coverage in the same atlas, the
-                // same pipeline, the same tint by vertex color. So it joins the
-                // open text run rather than opening a pass of its own, which
-                // would reorder it past everything else in the list.
-                try batch.begin(.text);
-                const entry = self.ensureIcon(ic.id, ic.size) catch |err| switch (err) {
-                    error.AtlasFull => continue,
-                    else => return err,
+                    if (entry.w == 0 or entry.h == 0) break :prim;
+                    // entry.left/top are the bitmap's top-left in device space, where
+                    // the icon grid's own top-left is (0, -height): the rasterizer
+                    // flips y, so the grid's top edge lands at minus the box height.
+                    // Adding it back turns the offset into one measured down from the
+                    // primitive's origin.
+                    const ix: f32 = ic.origin.x + @as(f32, @floatFromInt(entry.left)) - cur_off.x;
+                    const iy: f32 = ic.origin.y + ic.size.height + @as(f32, @floatFromInt(entry.top)) - cur_off.y;
+                    try self.appendCoverageQuad(&batch, entry, ix, iy, ic.color, viewport, 0, 0);
+                },
+            }
+            if (retain) |r| try r.footprints.append(self.gpa, blur_footprint orelse .{
+                .box = self.vertexBox(&batch, verts_start, tverts_start, prim_scissor, viewport),
+                .offset = prim_off,
+            });
+        }
+
+        var limit: ?hal.ScissorRect = null;
+        if (retain) |r| {
+            const changed = r.damage(r.ctx, r.footprints.items);
+            // No blur has drawn yet, so the pixels outside the box keep the
+            // previous frame, which is also the new frame there.
+            if (clear != null) {
+                const box = changed orelse {
+                    self.evictImageTextures();
+                    return;
                 };
-                if (entry.w == 0 or entry.h == 0) continue;
-                // entry.left/top are the bitmap's top-left in device space, where
-                // the icon grid's own top-left is (0, -height): the rasterizer
-                // flips y, so the grid's top edge lands at minus the box height.
-                // Adding it back turns the offset into one measured down from the
-                // primitive's origin.
-                const ix: f32 = ic.origin.x + @as(f32, @floatFromInt(entry.left)) - cur_off.x;
-                const iy: f32 = ic.origin.y + ic.size.height + @as(f32, @floatFromInt(entry.top)) - cur_off.y;
-                try self.appendCoverageQuad(&batch, entry, ix, iy, ic.color, viewport, 0, 0);
-            },
-        };
-        try self.submitBatch(ctx, target, viewport, &batch, clear);
+                limit = self.targetScissor(wholeColumns(box, r.footprints.items), viewport);
+            }
+        }
+        try self.submitBatch(ctx, target, viewport, &batch, clear, limit);
         self.evictImageTextures();
     }
 
+    /// The pixels a primitive writes with the vertices from `verts_start` and
+    /// `tverts_start` on, grown by one pixel for the edge pixels.
+    fn vertexBox(self: *const PrismBackend, batch: *const Batcher, verts_start: usize, tverts_start: usize, scissor: ?hal.ScissorRect, viewport: geom.PhysicalSize) damage.Box {
+        var lo: [2]f32 = .{ std.math.inf(f32), std.math.inf(f32) };
+        var hi: [2]f32 = .{ -std.math.inf(f32), -std.math.inf(f32) };
+        // `@min` drops a NaN, so a vertex that is not finite makes the box the viewport.
+        var finite = true;
+        for (batch.verts.items[verts_start..]) |v| {
+            finite = finite and std.math.isFinite(v.x + v.y);
+            lo = .{ @min(lo[0], v.x), @min(lo[1], v.y) };
+            hi = .{ @max(hi[0], v.x), @max(hi[1], v.y) };
+        }
+        for (batch.tverts.items[tverts_start..]) |v| {
+            finite = finite and std.math.isFinite(v.x + v.y);
+            lo = .{ @min(lo[0], v.x), @min(lo[1], v.y) };
+            hi = .{ @max(hi[0], v.x), @max(hi[1], v.y) };
+        }
+        if (!finite) return pixelBox(.{ .x = std.math.nan(f32), .y = 0, .width = 0, .height = 0 }, .zero, scissor, viewport, 0);
+        if (lo[0] > hi[0] or lo[1] > hi[1]) return .{};
+        // From clip space back to pixels, as `toClip` maps them.
+        const x0 = (lo[0] + 1) * 0.5 * viewport.width;
+        const x1 = (hi[0] + 1) * 0.5 * viewport.width;
+        const y0 = if (self.flip_y) (lo[1] + 1) * 0.5 * viewport.height else (1 - hi[1]) * 0.5 * viewport.height;
+        const y1 = if (self.flip_y) (hi[1] + 1) * 0.5 * viewport.height else (1 - lo[1]) * 0.5 * viewport.height;
+        return pixelBox(.{ .x = x0, .y = y0, .width = x1 - x0, .height = y1 - y0 }, .zero, scissor, viewport, 1);
+    }
+
+    /// The pixels of `rect` less the scroll offset, grown by `grow`, inside the
+    /// viewport and the scissor. A box that is not finite is the full viewport.
+    fn pixelBox(rect: geom.PhysicalRect, off: geom.PhysicalOffset, scissor: ?hal.ScissorRect, viewport: geom.PhysicalSize, grow: f32) damage.Box {
+        const w = viewport.width;
+        const h = viewport.height;
+        const x0 = rect.x - off.x - grow;
+        const y0 = rect.y - off.y - grow;
+        const x1 = rect.x - off.x + rect.width + grow;
+        const y1 = rect.y - off.y + rect.height + grow;
+        var box: damage.Box = if (std.math.isFinite(x0 + y0 + x1 + y1)) .{
+            .x0 = @intFromFloat(std.math.clamp(@floor(x0), 0, w)),
+            .y0 = @intFromFloat(std.math.clamp(@floor(y0), 0, h)),
+            .x1 = @intFromFloat(std.math.clamp(@ceil(x1), 0, w)),
+            .y1 = @intFromFloat(std.math.clamp(@ceil(y1), 0, h)),
+        } else .{ .x0 = 0, .y0 = 0, .x1 = @intFromFloat(w), .y1 = @intFromFloat(h) };
+        if (scissor) |s| box = box.intersect(.{
+            .x0 = s.x,
+            .y0 = s.y,
+            .x1 = s.x + @as(i32, @intCast(s.width)),
+            .y1 = s.y + @as(i32, @intCast(s.height)),
+        });
+        return if (box.isEmpty()) .{} else box;
+    }
+
+    /// `box` grown in x until it holds the columns of each primitive that
+    /// overlaps it. The software rasterizer steps the edge values across a row
+    /// from the first column of the triangle, so a scissor that cuts a triangle
+    /// on the left can change its pixels by a rounding step. Rows are found one
+    /// by one, so a cut at the top or the bottom changes nothing.
+    fn wholeColumns(box: damage.Box, footprints: []const damage.Footprint) damage.Box {
+        var out = box;
+        var grew = true;
+        while (grew) {
+            grew = false;
+            for (footprints) |f| {
+                if (!f.box.overlaps(out)) continue;
+                const x0 = @min(out.x0, f.box.x0);
+                const x1 = @max(out.x1, f.box.x1);
+                if (x0 == out.x0 and x1 == out.x1) continue;
+                out.x0 = x0;
+                out.x1 = x1;
+                grew = true;
+            }
+        }
+        return out;
+    }
+
+    /// `box` as a scissor in target rows, or null when it covers the target. A
+    /// target that is not flipped keeps its top row last.
+    fn targetScissor(self: *const PrismBackend, box: damage.Box, viewport: geom.PhysicalSize) ?hal.ScissorRect {
+        const h: i32 = @intFromFloat(viewport.height);
+        const all: damage.Box = .{ .x0 = 0, .y0 = 0, .x1 = @intFromFloat(viewport.width), .y1 = h };
+        const b = box.intersect(all);
+        if (std.meta.eql(b, all)) return null;
+        return .{
+            .x = b.x0,
+            .y = if (self.flip_y) b.y0 else h - b.y1,
+            .width = @intCast(b.x1 - b.x0),
+            .height = @intCast(b.y1 - b.y0),
+        };
+    }
+
     /// Submit the draws in `batch` and empty it. A `clear` color fills the
-    /// target first.
-    fn submitBatch(self: *PrismBackend, ctx: prism.Context, target: *hal.Resource, viewport: geom.PhysicalSize, batch: *Batcher, clear: ?geom.Color) !void {
+    /// target first. A `limit` keeps the clear and the draws inside it.
+    fn submitBatch(self: *PrismBackend, ctx: prism.Context, target: *hal.Resource, viewport: geom.PhysicalSize, batch: *Batcher, clear: ?geom.Color, limit: ?hal.ScissorRect) !void {
         try batch.flush();
         if (clear == null and batch.draws.items.len == 0) return;
         defer batch.reset();
@@ -1039,6 +1175,7 @@ pub const PrismBackend = struct {
         const cb = try ctx.beginCommands();
         defer cb.deinit();
         try cb.setRenderTarget(target);
+        if (limit) |l| try cb.setScissor(l);
         if (clear) |bg| try cb.clear(.{ .r = bg.r, .g = bg.g, .b = bg.b, .a = bg.a });
 
         // The command stream keeps pipeline, texture and vertex-buffer state between
@@ -2010,4 +2147,142 @@ test "a backdrop blur masks each corner by its own radius" {
     // and the square bottom left corner blurs (17, 22).
     try std.testing.expectEqual(@as(u8, 0), px[((31 - 9) * 64 + 17) * 4]);
     try std.testing.expect(px[((31 - 22) * 64 + 17) * 4] > 0);
+}
+
+const RetainCheck = struct {
+    old: ?[]const dl.Primitive = null,
+    old_fp: []const damage.Footprint = &.{},
+    new: []const dl.Primitive = &.{},
+    full: damage.Box,
+    changed: ?damage.Box = null,
+
+    fn hook(ctx: *anyopaque, fps: []const damage.Footprint) ?damage.Box {
+        const self: *RetainCheck = @ptrCast(@alignCast(ctx));
+        const old = self.old orelse return self.full;
+        self.changed = damage.between(old, self.old_fp, self.new, fps, self.full);
+        return self.changed;
+    }
+};
+
+fn retainFrame(gpa: std.mem.Allocator, font: *text.Font, list: *dl.DisplayList, glyphs: []const dl.PositionedGlyph, label: []const u8, button: geom.Color) !void {
+    list.clear();
+    const stops = [_]dl.GradientStop{
+        .{ .offset = 0, .color = geom.Color.rgb(0.2, 0.3, 0.4) },
+        .{ .offset = 1, .color = geom.Color.rgb(0.4, 0.1, 0.2) },
+    };
+    try list.append(gpa, .{ .rrect = .{ .rect = .{ .x = 0, .y = 0, .width = 96, .height = 20 }, .radius = 0, .color = .{}, .gradient = .{ .stops = &stops } } });
+    try list.append(gpa, .{ .shadow = .{ .rect = .{ .x = 10, .y = 30, .width = 30, .height = 14 }, .radius = 4, .offset = .{ .x = 0, .y = 2 }, .blur = 4, .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.5 } } });
+    try list.append(gpa, .{ .push_clip = .{ .rect = .{ .x = 8, .y = 28, .width = 40, .height = 20 } } });
+    try list.append(gpa, .{ .rrect = .{ .rect = .{ .x = 10.4, .y = 30.3, .width = 29.7, .height = 13.9 }, .radius = 6.5, .color = button } });
+    try list.append(gpa, .{ .pop_clip = {} });
+    try list.append(gpa, .{ .text = .{ .glyphs = glyphs, .text = label, .font = font, .size = 16, .color = geom.Color.rgb(1, 1, 1), .origin = .{ .x = 4.37, .y = 50.21 }, .ascent = 14.6 } });
+    try list.append(gpa, .{ .rrect = .{ .rect = .{ .x = 70, .y = 40, .width = 20, .height = 20 }, .radius = 10, .color = geom.Color.rgb(0, 0.8, 0.3), .stroke_width = 2 } });
+}
+
+test "a retained frame draws only the change and matches a full frame" {
+    const gpa = std.testing.allocator;
+    try requireRaster(gpa, std.testing.io);
+    const sel = prism.drivers.createBestDevice(gpa, std.testing.io) orelse return error.NoPrismDevice;
+    defer sel.device.deinit();
+    const dev = sel.device;
+    var font = try text.Font.load(gpa, text.builtin.neuropol_bytes);
+    defer font.deinit(gpa);
+    const W: u32 = 96;
+    const H: u32 = 72;
+    const vp: geom.PhysicalSize = .{ .width = W, .height = H };
+    const bg = geom.Color.rgb(0.1, 0.1, 0.15);
+
+    const glyphs0 = [_]dl.PositionedGlyph{ .{ .cp = 'T', .x = 0, .y = 0 }, .{ .cp = '0', .x = 11.73, .y = 0 } };
+    const glyphs1 = [_]dl.PositionedGlyph{ .{ .cp = 'T', .x = 0, .y = 0 }, .{ .cp = '1', .x = 11.73, .y = 0 } };
+
+    for ([_]bool{ true, false }) |flip| {
+        var backend = try PrismBackend.init(dev, gpa);
+        defer backend.deinit();
+        backend.flip_y = flip;
+        const kept = try dev.createResource(.{ .image = .{ .width = W, .height = H, .format = .rgba8_unorm, .usage = .{ .render_target = true } } });
+        defer dev.destroyResource(kept);
+        const fresh = try dev.createResource(.{ .image = .{ .width = W, .height = H, .format = .rgba8_unorm, .usage = .{ .render_target = true } } });
+        defer dev.destroyResource(fresh);
+        const ctx = try dev.createContext();
+        defer ctx.deinit();
+
+        var first: dl.DisplayList = .{};
+        defer first.deinit(gpa);
+        var second: dl.DisplayList = .{};
+        defer second.deinit(gpa);
+        try retainFrame(gpa, &font, &first, &glyphs0, "T0", geom.Color.rgb(0.3, 0.3, 0.9));
+        try retainFrame(gpa, &font, &second, &glyphs1, "T1", geom.Color.rgb(0.9, 0.3, 0.3));
+
+        var shown: std.ArrayList(damage.Footprint) = .empty;
+        defer shown.deinit(gpa);
+        var next: std.ArrayList(damage.Footprint) = .empty;
+        defer next.deinit(gpa);
+        var check: RetainCheck = .{ .full = .{ .x0 = 0, .y0 = 0, .x1 = W, .y1 = H } };
+        backend.retain = .{ .footprints = &shown, .ctx = &check, .damage = RetainCheck.hook };
+        try backend.render(ctx, kept, vp, first, bg);
+
+        // A pixel that the change does not reach, set to a value no frame draws.
+        const kept_px = try dev.mapResource(kept);
+        const row: usize = if (flip) H - 2 else 1;
+        const sentinel = (row * W + W - 2) * 4;
+        kept_px[sentinel..][0..4].* = .{ 1, 2, 3, 4 };
+
+        check.old = first.primitives.items;
+        check.old_fp = shown.items;
+        check.new = second.primitives.items;
+        backend.retain = .{ .footprints = &next, .ctx = &check, .damage = RetainCheck.hook };
+        try backend.render(ctx, kept, vp, second, bg);
+        const changed = check.changed.?;
+        try std.testing.expect(changed.x1 - changed.x0 < W or changed.y1 - changed.y0 < H);
+        try std.testing.expectEqual(@as(usize, second.primitives.items.len), next.items.len);
+
+        backend.retain = null;
+        try backend.render(ctx, fresh, vp, second, bg);
+        const fresh_px = try dev.mapResource(fresh);
+        try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, kept_px[sentinel..][0..4]);
+        kept_px[sentinel..][0..4].* = fresh_px[sentinel..][0..4].*;
+        try std.testing.expectEqualSlices(u8, fresh_px, kept_px);
+    }
+}
+
+test "a retained frame with no visible change keeps the target" {
+    const gpa = std.testing.allocator;
+    try requireRaster(gpa, std.testing.io);
+    const sel = prism.drivers.createBestDevice(gpa, std.testing.io) orelse return error.NoPrismDevice;
+    defer sel.device.deinit();
+    const dev = sel.device;
+    var backend = try PrismBackend.init(dev, gpa);
+    defer backend.deinit();
+    backend.flip_y = true;
+    const target = try dev.createResource(.{ .image = .{ .width = 8, .height = 8, .format = .rgba8_unorm, .usage = .{ .render_target = true } } });
+    defer dev.destroyResource(target);
+    const ctx = try dev.createContext();
+    defer ctx.deinit();
+    var list: dl.DisplayList = .{};
+    defer list.deinit(gpa);
+
+    var fps: std.ArrayList(damage.Footprint) = .empty;
+    defer fps.deinit(gpa);
+    const none = struct {
+        fn f(_: *anyopaque, _: []const damage.Footprint) ?damage.Box {
+            return null;
+        }
+    }.f;
+    var unused: u8 = 0;
+    backend.retain = .{ .footprints = &fps, .ctx = &unused, .damage = none };
+    const px = try dev.mapResource(target);
+    @memset(px, 7);
+    try backend.render(ctx, target, .{ .width = 8, .height = 8 }, list, geom.Color.rgb(1, 1, 1));
+    for (px) |b| try std.testing.expectEqual(@as(u8, 7), b);
+}
+
+test "whole columns holds each primitive that overlaps the box, rows unchanged" {
+    const fps = [_]damage.Footprint{
+        .{ .box = .{ .x0 = 0, .y0 = 15, .x1 = 12, .y1 = 18 } },
+        .{ .box = .{ .x0 = 30, .y0 = 0, .x1 = 40, .y1 = 5 } },
+        .{ .box = .{ .x0 = 24, .y0 = 10, .x1 = 50, .y1 = 12 } },
+        .{ .box = .{ .x0 = 5, .y0 = 19, .x1 = 25, .y1 = 30 } },
+    };
+    const out = PrismBackend.wholeColumns(.{ .x0 = 10, .y0 = 10, .x1 = 20, .y1 = 20 }, &fps);
+    try std.testing.expectEqual(damage.Box{ .x0 = 0, .y0 = 10, .x1 = 50, .y1 = 20 }, out);
 }
