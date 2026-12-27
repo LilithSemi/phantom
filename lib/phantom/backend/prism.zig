@@ -2164,13 +2164,22 @@ const RetainCheck = struct {
     }
 };
 
+/// The list keeps a pointer to the stops, so they must not be on the stack.
+const retain_stops = [_]dl.GradientStop{
+    .{ .offset = 0, .color = geom.Color.rgb(0.2, 0.3, 0.4) },
+    .{ .offset = 1, .color = geom.Color.rgb(0.4, 0.1, 0.2) },
+};
+
+/// Write `b` over the stack below the caller, so that data a list points to on
+/// a stack frame that is gone changes between frames.
+noinline fn scribbleStack(b: u8) void {
+    var junk: [4096]u8 = undefined;
+    @memset(@as([]volatile u8, &junk), b);
+}
+
 fn retainFrame(gpa: std.mem.Allocator, font: *text.Font, list: *dl.DisplayList, glyphs: []const dl.PositionedGlyph, label: []const u8, button: geom.Color) !void {
     list.clear();
-    const stops = [_]dl.GradientStop{
-        .{ .offset = 0, .color = geom.Color.rgb(0.2, 0.3, 0.4) },
-        .{ .offset = 1, .color = geom.Color.rgb(0.4, 0.1, 0.2) },
-    };
-    try list.append(gpa, .{ .rrect = .{ .rect = .{ .x = 0, .y = 0, .width = 96, .height = 20 }, .radius = 0, .color = .{}, .gradient = .{ .stops = &stops } } });
+    try list.append(gpa, .{ .rrect = .{ .rect = .{ .x = 0, .y = 0, .width = 96, .height = 20 }, .radius = 0, .color = .{}, .gradient = .{ .stops = &retain_stops } } });
     try list.append(gpa, .{ .shadow = .{ .rect = .{ .x = 10, .y = 30, .width = 30, .height = 14 }, .radius = 4, .offset = .{ .x = 0, .y = 2 }, .blur = 4, .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.5 } } });
     try list.append(gpa, .{ .push_clip = .{ .rect = .{ .x = 8, .y = 28, .width = 40, .height = 20 } } });
     try list.append(gpa, .{ .rrect = .{ .rect = .{ .x = 10.4, .y = 30.3, .width = 29.7, .height = 13.9 }, .radius = 6.5, .color = button } });
@@ -2219,6 +2228,7 @@ test "a retained frame draws only the change and matches a full frame" {
         defer next.deinit(gpa);
         var check: RetainCheck = .{ .full = .{ .x0 = 0, .y0 = 0, .x1 = W, .y1 = H } };
         backend.retain = .{ .footprints = &shown, .ctx = &check, .damage = RetainCheck.hook };
+        scribbleStack(0x3e);
         try backend.render(ctx, kept, vp, first, bg);
 
         // A pixel that the change does not reach, set to a value no frame draws.
@@ -2237,6 +2247,7 @@ test "a retained frame draws only the change and matches a full frame" {
         try std.testing.expectEqual(@as(usize, second.primitives.items.len), next.items.len);
 
         backend.retain = null;
+        scribbleStack(0x3f);
         try backend.render(ctx, fresh, vp, second, bg);
         const fresh_px = try dev.mapResource(fresh);
         try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, kept_px[sentinel..][0..4]);
