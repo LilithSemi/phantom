@@ -441,6 +441,10 @@ fn appendShadowQuad(verts: *std.ArrayList(Vtx), gpa: std.mem.Allocator, s: dl.Sh
     for (idx) |i| try verts.append(gpa, v[i]);
 }
 
+/// The number of frames an image texture stays after its last draw. A short
+/// gap, such as one frame with the image hidden, then does not upload it again.
+const image_keep_frames = 4;
+
 pub const PrismBackend = struct {
     gpa: std.mem.Allocator,
     device: prism.Device,
@@ -457,7 +461,9 @@ pub const PrismBackend = struct {
     image_fs: *hal.ShaderModule,
     image_pipeline: *hal.Pipeline,
     image_sampler_binding: u32,
-    image_textures: std.AutoHashMapUnmanaged(usize, *hal.Resource) = .empty,
+    image_textures: std.AutoHashMapUnmanaged(usize, ImageTexture) = .empty,
+    /// Counts calls to `render`. Each image texture keeps the frame of its last draw.
+    frame: u64 = 0,
     blur_vs: *hal.ShaderModule,
     blur_fs: *hal.ShaderModule,
     /// Writes a horizontal pass into a texture without blending.
@@ -641,11 +647,15 @@ pub const PrismBackend = struct {
         };
     }
 
+    const ImageTexture = struct {
+        resource: *hal.Resource,
+        last_frame: u64,
+    };
+
     pub fn deinit(self: *PrismBackend) void {
-        // Free cached image textures (no eviction in v1; all freed here at shutdown).
         var it = self.image_textures.valueIterator();
         while (it.next()) |tex| {
-            self.device.destroyResource(tex.*);
+            self.device.destroyResource(tex.resource);
         }
         self.image_textures.deinit(self.gpa);
         self.device.destroyPipeline(self.blur_pipeline);
@@ -665,7 +675,10 @@ pub const PrismBackend = struct {
 
     fn ensureImageTexture(self: *PrismBackend, img: *image_mod.Image) !?*hal.Resource {
         const key = img.cache_id;
-        if (self.image_textures.get(key)) |t| return t;
+        if (self.image_textures.getPtr(key)) |t| {
+            t.last_frame = self.frame;
+            return t.resource;
+        }
         // Decode on demand. On corrupt or unsupported format we soft-skip (return null)
         // rather than propagating an error: a missing image should never crash the frame.
         // PrismBackend has no FaultSink reference in v1, so we skip silently here.
@@ -677,8 +690,21 @@ pub const PrismBackend = struct {
         errdefer self.device.destroyResource(tex);
         const dst = try self.device.mapResource(tex);
         @memcpy(dst[0 .. img.width * img.height * 4], rgba[0 .. img.width * img.height * 4]);
-        try self.image_textures.put(self.gpa, key, tex);
+        try self.image_textures.put(self.gpa, key, .{ .resource = tex, .last_frame = self.frame });
         return tex;
+    }
+
+    /// Free the textures of images not drawn in the last `image_keep_frames`
+    /// frames. An image without an `Image.Cache` gets a new cache id on each
+    /// mount, so its old texture is never found again. An image drawn again
+    /// after this uploads its pixels again.
+    fn evictImageTextures(self: *PrismBackend) void {
+        var it = self.image_textures.iterator();
+        while (it.next()) |entry| {
+            if (self.frame - entry.value_ptr.last_frame < image_keep_frames) continue;
+            self.device.destroyResource(entry.value_ptr.resource);
+            self.image_textures.removeByPtr(entry.key_ptr);
+        }
     }
 
     /// The atlas entry for `id` at `size` device pixels, expanding the centreline
@@ -752,6 +778,7 @@ pub const PrismBackend = struct {
     /// emitted in list order, so a primitive covers everything before it and nothing
     /// after it. Consecutive primitives of one kind still share a single draw.
     pub fn render(self: *PrismBackend, ctx: prism.Context, target: *hal.Resource, viewport: geom.PhysicalSize, list: dl.DisplayList, bg: geom.Color) !void {
+        self.frame += 1;
         var batch = Batcher{ .gpa = self.gpa };
         defer batch.deinit();
         // The first submit clears the target. A blur submits the draws before it.
@@ -973,6 +1000,7 @@ pub const PrismBackend = struct {
             },
         };
         try self.submitBatch(ctx, target, viewport, &batch, clear);
+        self.evictImageTextures();
     }
 
     /// Submit the draws in `batch` and empty it. A `clear` color fills the
@@ -1662,6 +1690,41 @@ test "two images and two rects interleaved stack in list order: the last one cov
     const bottom = (32 * W + 3) * 4;
     try std.testing.expect(px[bottom + 0] > 200);
     try std.testing.expect(px[bottom + 1] < 60 and px[bottom + 2] < 60);
+}
+
+test "textures of images no longer drawn are freed, and an image drawn every frame keeps its texture" {
+    const gpa = std.testing.allocator;
+    try requireRaster(gpa, std.testing.io);
+    const sel = prism.drivers.createBestDevice(gpa, std.testing.io) orelse return error.NoPrismDevice;
+    defer sel.device.deinit();
+    const dev = sel.device;
+
+    var backend = try PrismBackend.init(dev, gpa);
+    defer backend.deinit();
+
+    const target = try dev.createResource(.{ .image = .{ .width = 16, .height = 16, .format = .rgba8_unorm, .usage = .{ .render_target = true } } });
+    defer dev.destroyResource(target);
+    const ctx = try dev.createContext();
+    defer ctx.deinit();
+
+    const px = solidRgba(0xFF, 0x00, 0x00);
+    var kept = image_mod.fromRgba(&px, 2, 2);
+    var kept_texture: ?*hal.Resource = null;
+
+    // Each frame draws one fresh image, as a remount without an Image.Cache does.
+    for (0..32) |_| {
+        var fresh = image_mod.fromRgba(&px, 2, 2);
+        var list = dl.DisplayList{};
+        defer list.deinit(gpa);
+        try list.append(gpa, .{ .image = .{ .image = &kept, .rect = .{ .x = 0, .y = 0, .width = 8, .height = 8 }, .opacity = 1 } });
+        try list.append(gpa, .{ .image = .{ .image = &fresh, .rect = .{ .x = 8, .y = 8, .width = 8, .height = 8 }, .opacity = 1 } });
+        try backend.render(ctx, target, .{ .width = 16, .height = 16 }, list, geom.Color.rgb(0, 0, 0));
+
+        try std.testing.expect(backend.image_textures.count() <= image_keep_frames + 1);
+        const entry = backend.image_textures.get(kept.cache_id) orelse return error.TestExpectedEqual;
+        if (kept_texture) |t| try std.testing.expectEqual(t, entry.resource);
+        kept_texture = entry.resource;
+    }
 }
 
 test "a rule stretched to its box inks the full height, where a square one leaves a gap" {
